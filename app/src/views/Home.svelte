@@ -1,24 +1,25 @@
 <script lang="ts">
-  import { tick } from 'svelte'
+  import { onMount, tick, untrack } from 'svelte'
+  import { MediaQuery } from 'svelte/reactivity'
   import Icon from '../components/Icon.svelte'
   import ProblemText from '../components/ProblemText.svelte'
   import Schedule from '../components/Schedule.svelte'
-  import { confirmWake, deviceUrl, power, reachable, Unreachable, wake } from '../lib/api'
+  import Sheet from '../components/Sheet.svelte'
+  import { confirmWake, deviceUrl, power, probe, reachable, Unreachable, wake, wakeScreen } from '../lib/api'
+  import { Devices } from '../lib/devices.svelte'
   import { Problem, toProblem } from '../lib/errors'
+  import { onNetworkChange, phone } from '../lib/phone'
   import {
     canWakeLocally,
-    devicesFrom,
-    devicesFromNearby,
     installPhoneApp,
     isDesktopApp,
     isPhoneApp,
     knownPcs,
-    listDevices,
     nearbyPcs,
     newerPhoneApp,
-    rememberedWakeDevices,
     wakeLocally,
   } from '../lib/platform'
+  import { attachPull, PULL_ENOUGH } from '../lib/pull'
   import { summary } from '../lib/schedule'
   import { share } from '../lib/share.svelte'
   import type { Device, DisplayInfo, HostInfo, NearbyPc, PowerAction, PowerSchedule, WakeAdapter } from '../lib/types'
@@ -29,10 +30,14 @@
     onsettings,
   }: { onconnect: (t: { url: string; info: HostInfo }) => void; onsettings: () => void } = $props()
 
+  const devices = new Devices()
   /** Every device, including the one this runs on, which can wake the others. */
-  let all = $state<Device[] | null>(null)
+  const all = $derived(devices.all)
   const list = $derived(all?.filter((d) => !d.isYou) ?? null)
-  let error = $state<Problem | null>(null)
+  const error = $derived(devices.error)
+
+  /** On a phone, menus and questions come up from the bottom of the screen instead of on a PC's small picture. */
+  const narrow = new MediaQuery('max-width: 560px')
 
   type Action = PowerAction | 'testWake'
   /** What's going on with a device beyond what the list says. */
@@ -43,6 +48,10 @@
     | { kind: 'down'; text: string; asleep: boolean; at: number }
     | { kind: 'note'; text: string; problem: boolean }
     | { kind: 'schedule' }
+  /** Couldn't open the Tailscale app. */
+  let noTailscale = $state(false)
+  const openTailscale = () => (noTailscale = !phone?.openTailscale())
+
   /** By device ID. Replaced on every change, so a timer can tell whether its row is still there. */
   let rows = $state.raw<Record<string, Row>>({})
   let menuFor = $state<string | null>(null)
@@ -79,7 +88,7 @@
    * The phone app asks one of the owner's PCs for the list. To find one, it
    * looks on the phone's Wi-Fi, and when none answers there, the owner names one.
    */
-  const noPcs = isPhoneApp && knownPcs().length === 0 && rememberedWakeDevices().length === 0
+  const noPcs = isPhoneApp && knownPcs().length === 0 && !untrack(() => devices.all)
   let askPc = $state(noPcs)
   let pcName = $state('')
   let finding = $state(false)
@@ -99,10 +108,8 @@
     try {
       found = await nearbyPcs()
       // Unless a PC named meanwhile answered first.
-      const list = found.length && askPc ? await devicesFromNearby(found) : null
-      if (list && askPc) {
-        all = list
-        error = null
+      if (found.length && askPc) {
+        await devices.useNearby(found)
         askPc = false
       }
     } catch (e) {
@@ -132,8 +139,7 @@
     if (!name || finding) return
     finding = true
     try {
-      all = await devicesFrom(name)
-      error = null
+      await devices.usePc(name)
       pcProblem = null
       askPc = false
     } catch (e) {
@@ -155,60 +161,84 @@
     document.getElementById('pc-name')?.focus()
   }
 
+  async function stopAsking() {
+    askPc = false
+    pcProblem = null
+    await tick()
+    heading?.focus()
+  }
+
   async function load() {
     if (askPc) return
-    try {
-      all = await listDevices()
-      error = null
-      refreshPreviews(all)
-      const fresh = Object.entries(changedSchedules).filter(([, c]) => Date.now() - c.at < 15_000)
-      if (fresh.length < Object.keys(changedSchedules).length) changedSchedules = Object.fromEntries(fresh)
-      // A PC put to sleep or shut down from here answers again. The list can
-      // lag a few seconds behind, so only trust it once that's passed.
-      for (const d of all) {
-        const row = rows[d.id]
-        if (d.host && row?.kind === 'down' && Date.now() - row.at > 15_000) set(d.id, null)
-      }
-    } catch (e) {
-      // If every PC stops answering, drop stale live host data so the Wake
-      // button appears for devices the phone already knows how to wake.
-      if (isPhoneApp) {
-        const saved = rememberedWakeDevices()
-        if (saved.length) {
-          all = saved
-          error = null
-          return
-        }
-      }
-      // Keep showing the last good list; only an empty screen needs the error.
-      if (!all) error = toProblem(e, 'Couldn’t get the list of devices.')
+    await devices.refresh()
+    if (gone) return
+    const list = devices.all ?? []
+    refreshPreviews(list)
+    const fresh = Object.entries(changedSchedules).filter(([, c]) => Date.now() - c.at < 15_000)
+    if (fresh.length < Object.keys(changedSchedules).length) changedSchedules = Object.fromEntries(fresh)
+    // A PC put to sleep or shut down from here is back. It says so itself, or
+    // another PC does, whose word can be a few seconds old.
+    for (const d of list) {
+      const row = rows[d.id]
+      if (row?.kind !== 'down') continue
+      if (devices.heardSince(d.id, row.at) || (d.host && Date.now() - row.at > 15_000)) set(d.id, null)
     }
   }
 
-  // Refresh while the list is on screen so devices that wake up or start
-  // Conductor appear on their own. Nothing is polled while hidden.
-  $effect(() => {
-    load()
-    let timer = window.setInterval(load, 10_000)
-    const onVisibility = () => {
-      clearInterval(timer)
-      if (document.hidden) return
-      load()
-      timer = window.setInterval(load, 10_000)
+  // Refresh while the list is on screen, so PCs that wake up or start Conductor
+  // appear on their own. Nothing is asked while hidden.
+  onMount(() => {
+    let timer: number | undefined
+    let runs = 0
+    const run = async () => {
+      const mine = ++runs
+      clearTimeout(timer)
+      await load()
+      if (gone || document.hidden || mine !== runs) return
+      // Sooner while there's news to expect: a PC that may have gone, or none at all.
+      const none = !devices.all?.some((d) => d.host)
+      timer = window.setTimeout(run, devices.unsure ? 2000 : none ? 5000 : 10_000)
     }
+    run()
+    const onVisibility = () => (document.hidden ? clearTimeout(timer) : run())
     document.addEventListener('visibilitychange', onVisibility)
+    const offNetwork = onNetworkChange(() => document.hidden || run())
+    const offPull = attachPull({
+      can: () => !askPc && !document.querySelector('dialog[open]'),
+      onpull: (distance) => (pull = distance),
+      onrefresh: () => {
+        pulled = true
+        refresh().finally(() => (pulled = false))
+      },
+    })
     return () => {
-      clearInterval(timer)
+      gone = true
+      clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisibility)
+      offNetwork()
+      offPull()
+      for (const url of Object.values(previews)) URL.revokeObjectURL(url)
     }
   })
 
-  // Tracks nothing, so this only runs when the list goes away.
+  /** How far the page is pulled down. */
+  let pull = $state(0)
+  /** Pulling it down started the refresh, so it stays down until that's done. */
+  let pulled = $state(false)
+  /** Looking because someone asked, rather than now and then. */
+  let refreshing = $state(false)
+
+  async function refresh() {
+    if (refreshing) return
+    refreshing = true
+    // New pictures too.
+    previewAt.clear()
+    // Long enough to see that it did something.
+    await Promise.all([load(), new Promise((r) => setTimeout(r, 600))])
+    refreshing = false
+  }
+
   let gone = false
-  $effect(() => () => {
-    gone = true
-    for (const url of Object.values(previews)) URL.revokeObjectURL(url)
-  })
 
   /** Asks PCs that share a picture of their screen for a new one now and then. */
   function refreshPreviews(list: Device[]) {
@@ -218,7 +248,7 @@
     for (const id of previewAt.keys()) if (!ids.has(id)) previewAt.delete(id)
     for (const d of list) {
       if (d.isYou) continue
-      if (!d.host?.preview || rows[d.id]?.kind === 'down') {
+      if (!d.host?.preview || d.host.screenOff || rows[d.id]?.kind === 'down') {
         previewAt.delete(d.id)
         if (previews[d.id]) showPreview(d.id, null)
         continue
@@ -250,9 +280,7 @@
   }
 
   function retry() {
-    error = null
-    all = null
-    load()
+    refresh()
     // The button goes away while it looks.
     heading.focus()
   }
@@ -271,6 +299,33 @@
     setTimeout(() => rows[id] === row && set(id, null), problem ? 60_000 : 15_000)
   }
 
+  /** How long the screen has to be off with the PC still answering to count as that and no more. */
+  const DARK_FOR = 20_000
+
+  /**
+   * Waits for a PC to go to sleep. Some laptops keep running while they look
+   * asleep, with only the screen off. That's as asleep as they get, and they
+   * can still be connected to.
+   */
+  async function fellAsleep(url: string): Promise<'asleep' | 'screenOff' | null> {
+    let darkSince = 0
+    let result: 'asleep' | 'screenOff' | null = null
+    await waitUntil(async () => {
+      const host = await probe(url)
+      if (!host) {
+        if (!(await reachable(url))) result = 'asleep'
+      } else if (!host.screenOff) {
+        darkSince = 0
+      } else {
+        // Going to sleep turns the screen off first.
+        darkSince ||= Date.now()
+        if (Date.now() - darkSince >= DARK_FOR) result = 'screenOff'
+      }
+      return !!result
+    }, 90_000)
+    return result
+  }
+
   const offline = (url: string) => async () => !(await reachable(url))
 
   async function runPower(d: Device, action: PowerAction) {
@@ -284,7 +339,13 @@
       note(d.id, `Couldn’t ask ${d.name} to ${verb}. Try again.`, true)
       return
     }
-    if (!(await waitUntil(offline(url), 90_000))) {
+    const slept = action === 'sleep' ? await fellAsleep(url) : null
+    if (slept === 'screenOff') {
+      set(d.id, null)
+      load()
+      return
+    }
+    if (action === 'sleep' ? !slept : !(await waitUntil(offline(url), 90_000))) {
       note(d.id, `${d.name} didn’t ${verb}. Connect to see what’s holding it up.`, true)
       return
     }
@@ -313,74 +374,95 @@
     ]
   }
 
-  /** Try each available path, then repeat until the PC answers or two minutes pass. */
-  async function wakeAndWait(
-    d: Device,
-    adapters: WakeAdapter[],
-    sources: WakeSource[],
-  ): Promise<'woke' | 'unconfirmed' | 'failed'> {
-    const url = deviceUrl(d)
-    const deadline = Date.now() + 120_000
-    let sentAny = false
+  /** How long to keep trying to wake a PC. Starting from hibernation can take over a minute. */
+  const WAKE_FOR = 120_000
+  const WAKE_AGAIN_EVERY = 8000
+
+  /**
+   * Sends wake signals every way there is, again and again, until the PC
+   * answers. Asking it goes on all the while, so this ends as soon as it's back.
+   * Throws when no signal could be sent at all.
+   */
+  async function wakeAndWait(d: Device, stopped: () => boolean): Promise<'woke' | 'unconfirmed' | 'stopped'> {
+    const adapters = d.wake?.adapters ?? []
+    const began = Date.now()
+    let ended = false
+    let sent = false
     let lastError: unknown = null
-    while (Date.now() < deadline) {
-      let sentThisRound = false
-      for (const source of sources) {
-        if (Date.now() >= deadline) break
-        try {
-          if (source.kind === 'local') await wakeLocally(adapters)
-          else await wake(deviceUrl(source.device), adapters)
-          sentThisRound = true
-          sentAny = true
-        } catch (e) {
-          // Try another device, but preserve the reason if every path fails.
-          lastError = e
-          continue
+
+    const signal = async () => {
+      while (!ended && !stopped()) {
+        // Looked up each time: the phone may join the Wi-Fi, or another PC there may come on.
+        const tries = await Promise.allSettled(
+          wakeSources(d).map((s) => (s.kind === 'local' ? wakeLocally(adapters) : wake(deviceUrl(s.device), adapters))),
+        )
+        for (const t of tries) {
+          if (t.status === 'fulfilled') sent = true
+          else lastError = t.reason
         }
-        if (await waitUntil(() => reachable(url), Math.min(20_000, deadline - Date.now()), 3000)) return 'woke'
-      }
-      if (!sentThisRound) {
-        if (!sentAny && lastError) throw lastError
-        return sentAny ? 'unconfirmed' : 'failed'
+        if (!sent) return
+        await new Promise((r) => setTimeout(r, WAKE_AGAIN_EVERY))
       }
     }
-    return 'unconfirmed'
+    const signals = signal()
+    const failed = signals.then(() => !sent)
+
+    const back = waitUntil(
+      async () => stopped() || devices.heardSince(d.id, began) || (await devices.check(d)),
+      WAKE_FOR,
+      1500,
+    )
+    const none = await Promise.race([back.then(() => false), failed.then((f) => f || back.then(() => false))])
+    if (none) throw lastError ?? new Problem('No device here could send the wake signal. Try again.')
+    const woke = await back
+    ended = true
+    if (stopped()) return 'stopped'
+    if (!woke) return 'unconfirmed'
+    // The network can wake a PC and leave its screen off. PCs before 0.1.24 can't be asked.
+    await wakeScreen(deviceUrl(d)).catch(() => {})
+    return 'woke'
   }
+
+  /** Shows a row as waking. The result says whether it still is, or was stopped. */
+  function setWaking(d: Device) {
+    const row: Row = { kind: 'busy', text: 'Waking…', waking: true }
+    set(d.id, row)
+    return () => gone || rows[d.id] !== row
+  }
+
+  const noWakePath = (d: Device) =>
+    isPhoneApp
+      ? `Join the Wi-Fi ${d.name} is on to wake it, or turn on another PC there that runs Conductor.`
+      : `To wake ${d.name}, turn on another PC on its network that runs Conductor.`
+
+  const didNotAnswer = (d: Device) =>
+    `${d.name} didn’t answer. If it’s still asleep, check that it’s plugged in and that Wake-on-LAN is turned on in its settings.`
 
   async function runWake(d: Device) {
     if (!d.wake?.adapters.length) {
-      note(d.id, `Conductor hasn't saved the network adapter for ${d.name} yet. Connect to it while it's on first.`, true)
+      note(d.id, `Connect to ${d.name} once while it’s on. After that, it can be woken from here.`, true)
       return
     }
-    const sources = wakeSources(d)
-    if (!sources.length) {
-      note(d.id, `No wake path is available. Connect this device to ${d.name}'s Wi-Fi or turn on a Conductor PC on its network.`, true)
+    if (!wakeSources(d).length) {
+      note(d.id, noWakePath(d), true)
       return
     }
-    set(d.id, { kind: 'busy', text: 'Waking…', waking: true })
+    const stopped = setWaking(d)
     try {
-      switch (await wakeAndWait(d, d.wake.adapters, sources)) {
-        case 'woke':
-          set(d.id, null)
-          load()
-          break
-        case 'unconfirmed':
-          note(d.id, `Wake packets were sent to ${d.name}, but its Conductor service didn't respond. The PC may be awake; check that Conductor is installed and running there.`, true)
-          break
-        case 'failed':
-          note(d.id, 'No available device could send the wake signal. Try again.', true)
-      }
+      const result = await wakeAndWait(d, stopped)
+      if (result === 'woke') {
+        set(d.id, null)
+        load()
+      } else if (result === 'unconfirmed') note(d.id, didNotAnswer(d), true)
     } catch (e) {
-      note(d.id, toProblem(e, 'Couldn’t send Wake-on-LAN packets.').message, true)
+      if (!stopped()) note(d.id, toProblem(e, 'Couldn’t send the wake signal.').message, true)
     }
   }
 
   async function runTestWake(d: Device) {
-    const sources = wakeSources(d)
-    const adapters = d.wake?.adapters
-    if (!adapters?.length) return
-    if (!sources.length) {
-      note(d.id, `Can't test waking ${d.name} without a local network connection or another online Conductor PC on its LAN.`, true)
+    if (!d.wake?.adapters.length) return
+    if (!wakeSources(d).length) {
+      note(d.id, noWakePath(d), true)
       return
     }
     const url = deviceUrl(d)
@@ -391,25 +473,30 @@
       note(d.id, `Couldn’t ask ${d.name} to go to sleep.`, true)
       return
     }
-    if (!(await waitUntil(offline(url), 90_000))) {
+    const slept = await fellAsleep(url)
+    if (slept === 'screenOff') {
+      note(d.id, `${d.name} only turned its screen off, so it doesn’t need waking. Connect any time.`)
+      load()
+      return
+    }
+    if (!slept) {
       note(d.id, `${d.name} didn’t go to sleep, so waking wasn’t tested.`, true)
       return
     }
-    // A PC that has only just dropped off the network may not be listening for wake packets yet.
+    // A PC that has only just dropped off the network may not be listening for wake signals yet.
     await new Promise((r) => setTimeout(r, 15_000))
-    set(d.id, { kind: 'busy', text: 'Waking…', waking: true })
-    let result: 'woke' | 'unconfirmed' | 'failed'
+    const stopped = setWaking(d)
     try {
-      result = await wakeAndWait(d, adapters, sources)
-    } catch (e) {
-      note(d.id, `${d.name} didn’t wake. ${toProblem(e, 'Couldn’t send Wake-on-LAN packets.').message} Wake it at the PC.`, true)
-      return
-    }
-    if (result !== 'woke') {
+      const result = await wakeAndWait(d, stopped)
+      if (result === 'stopped') return
       if (result === 'unconfirmed') {
-        note(d.id, `Wake packets were sent to ${d.name}, but Conductor didn't respond. Check whether the PC woke; its Conductor service may be stopped or outdated.`, true)
-      } else {
-        note(d.id, `No available device could send the wake signal to ${d.name}. Press a key or the power button on the PC to wake it.`, true)
+        note(d.id, didNotAnswer(d), true)
+        return
+      }
+    } catch (e) {
+      if (!stopped()) {
+        const why = toProblem(e, 'Couldn’t send the wake signal.').message
+        note(d.id, `${d.name} didn’t wake. ${why} Wake it at the PC.`, true)
       }
       return
     }
@@ -432,7 +519,7 @@
   /** Offline PCs always show Wake. If details or a route are unavailable,
    * the action explains why instead of vanishing from the UI. */
   function wakeable(d: Device, row: Row | undefined) {
-    return !d.host || row?.kind === 'down'
+    return (!d.host && !d.checking) || row?.kind === 'down'
   }
 
   async function ask(d: Device, action: Action) {
@@ -507,6 +594,23 @@
     return { width, height, rects }
   }
 
+  /** What the sheet on a phone shows: the power options of a PC, or the question about one of them. */
+  const sheet = $derived.by(() => {
+    if (!narrow.current) return null
+    for (const d of list ?? []) {
+      const row = rows[d.id]
+      if (row?.kind === 'confirm') return { d, action: row.action }
+      if (menuFor === d.id && d.host) return { d, action: null }
+    }
+    return null
+  })
+
+  function closeSheet() {
+    if (!sheet) return
+    menuFor = null
+    if (sheet.action) cancel(sheet.d)
+  }
+
   async function toggleMenu(d: Device) {
     menuFor = menuFor === d.id ? null : d.id
     await tick()
@@ -548,7 +652,7 @@
   }
 
   function closeMenuOutside(e: PointerEvent) {
-    if (!menuFor || (e.target as Element).closest?.('.more')) return
+    if (!menuFor || narrow.current || (e.target as Element).closest?.('.more')) return
     menuFor = null
     // Like any menu, the click that closes it does nothing else, such as connecting.
     const swallow = (c: MouseEvent) => {
@@ -572,23 +676,28 @@
     return changedSchedules[d.id]?.schedule ?? d.host?.schedule
   }
 
-  function availability(d: Device): 'ready' | 'not-running' | 'offline' {
-    if (d.host) return 'ready'
+  function availability(d: Device): 'ready' | 'screen-off' | 'not-running' | 'offline' {
+    // Without a screen that's on, there may be no displays to list either.
+    if (d.host) return d.host.screenOff || !d.host.displays.length ? 'screen-off' : 'ready'
     return d.online && !d.silent ? 'not-running' : 'offline'
   }
 
   function describe(d: Device, row: Row | undefined) {
     if (row && row.kind !== 'confirm' && row.kind !== 'schedule') return row.text
-    switch (availability(d)) {
-      case 'ready': {
+    if (d.checking && !d.host) return 'Checking…'
+    const state = availability(d)
+    switch (state) {
+      case 'ready':
+      case 'screen-off': {
         const n = d.host!.displays.length
-        const displays = `${n} ${n === 1 ? 'display' : 'displays'}`
+        const now = state === 'screen-off' ? 'On, screen off' : `${n} ${n === 1 ? 'display' : 'displays'}`
         const scheduled = summary(scheduleOf(d) ?? [])
-        return scheduled ? `${displays}, ${scheduled}` : displays
+        return scheduled ? `${now}, ${scheduled}` : now
       }
       case 'not-running':
         return 'Conductor isn’t running'
       case 'offline': {
+        if (devices.off) return 'Can’t tell while Tailscale is off'
         // Tailscale can call a PC online for hours after it went to sleep.
         const seen = d.silent
           ? 'Not answering, likely asleep'
@@ -596,7 +705,7 @@
             ? `Offline, last seen ${ago(d.lastSeen)}`
             : 'Offline'
         return d.wake?.adapters.length && !wakeSources(d).length
-          ? `${seen}. To wake it, connect this device to its network or turn on another PC there.`
+          ? `${seen}. ${noWakePath(d)}`
           : seen
       }
     }
@@ -612,6 +721,7 @@
   function rowClass(d: Device, row: Row | undefined) {
     if (row?.kind === 'busy') return row.waking ? 'asleep busy' : `${availability(d)} busy`
     if (row?.kind === 'down') return row.asleep ? 'asleep' : 'offline'
+    if (d.checking && !d.host) return 'offline busy'
     return availability(d)
   }
 
@@ -652,12 +762,24 @@
 
 <svelte:window onpointerdown={closeMenuOutside} />
 
-<main>
+<!-- What the page uncovers when it's pulled down. The Refresh button does the same. -->
+<div class="pull" class:enough={pull >= PULL_ENOUGH} class:refreshing={pulled} style:--pull={pull} aria-hidden="true">
+  <Icon name="restart" />
+</div>
+
+<main class:pulled={pull > 0} style:translate={pull ? `0 ${pull}px` : pulled ? '0 56px' : null}>
   <header>
     <h1 bind:this={heading} tabindex="-1">Your PCs</h1>
-    {#if isDesktopApp}
-      <button class="btn quiet" onclick={onsettings}><Icon name="settings" />Settings</button>
-    {/if}
+    <div class="header-actions">
+      {#if !askPc}
+        <button class="btn quiet refresh" class:refreshing aria-disabled={refreshing} onclick={refresh}>
+          <Icon name="restart" />Refresh
+        </button>
+      {/if}
+      {#if isDesktopApp}
+        <button class="btn quiet" onclick={onsettings}><Icon name="settings" />Settings</button>
+      {/if}
+    </div>
   </header>
 
   <!-- Always there, so screen readers announce what appears in it. -->
@@ -692,6 +814,14 @@
           <button class="btn quiet" onclick={() => (phoneUpdate = null)}>Not now</button>
         </div>
       </div>
+    {/if}
+    {#if devices.off && !askPc}
+      <div class="shared">
+        <span class="shared-icon"><Icon name="info" /></span>
+        <p>Tailscale is off on this phone. Turn it on to reach your PCs.</p>
+        <button class="btn" onclick={openTailscale}>Open Tailscale</button>
+      </div>
+      {#if noTailscale}<p class="nearby-status">Tailscale isn’t installed on this phone.</p>{/if}
     {/if}
     {#if askPc && looking}
       <p class="quiet nearby-status">Looking for PCs on this Wi-Fi…</p>
@@ -728,6 +858,7 @@
         />
         <button class="btn primary" disabled={finding}>{finding ? 'Finding…' : 'Find PCs'}</button>
       </div>
+      {#if all}<button type="button" class="btn quiet" onclick={stopAsking}>Cancel</button>{/if}
       {#if pcProblem}
         <div class="problem" id="pc-problem" role="alert">
           <ProblemText problem={pcProblem} />
@@ -740,7 +871,7 @@
     <div class="problem" role="alert">
       <ProblemText problem={error} />
       <div class="buttons">
-        <button class="btn" onclick={retry}>Try again</button>
+        <button class="btn" aria-disabled={refreshing} onclick={retry}>Try again</button>
         {#if isPhoneApp}
           <button class="btn quiet" onclick={usePc}>Use another PC</button>
         {/if}
@@ -758,9 +889,9 @@
       {#each list as d (d.id)}
         {@const row = rows[d.id]}
         {@const waker = wakeable(d, row)}
-        {@const on = availability(d) === 'ready' && row?.kind !== 'down'}
+        {@const on = !!d.host && row?.kind !== 'down'}
         {@const preview = on ? previews[d.id] : undefined}
-        {@const osd = row?.kind === 'busy' || row?.kind === 'confirm'}
+        {@const osd = row?.kind === 'busy' || (row?.kind === 'confirm' && !narrow.current)}
         {@const map = on && !preview && !osd && d.host ? arrangement(d.host.displays) : null}
         {@const connectable = on && !waker && !osd && row?.kind !== 'schedule'}
         {@const powered = connectable && !!d.host}
@@ -813,7 +944,7 @@
                 >
                   <Icon name="power" />
                 </button>
-                {#if menuFor === d.id}
+                {#if menuFor === d.id && !narrow.current}
                   <div
                     class="menu"
                     role="menu"
@@ -822,35 +953,14 @@
                     data-menu={d.id}
                     onkeydown={(e) => onMenuKey(e, d)}
                   >
-                    <button role="menuitem" tabindex="-1" onclick={() => ask(d, 'sleep')}>
-                      <Icon name="sleep" />Sleep
-                    </button>
-                    <button role="menuitem" tabindex="-1" onclick={() => ask(d, 'restart')}>
-                      <Icon name="restart" />Restart
-                    </button>
-                    <button role="menuitem" tabindex="-1" onclick={() => ask(d, 'shutDown')}>
-                      <Icon name="power" />Shut down
-                    </button>
-                    {#if d.host.schedule || canTestWake(d)}
-                      <div class="separator" role="separator"></div>
-                    {/if}
-                    {#if d.host.schedule}
-                      <button role="menuitem" tabindex="-1" onclick={() => openSchedule(d)}>
-                        <Icon name="clock" />Schedule
-                      </button>
-                    {/if}
-                    {#if canTestWake(d)}
-                      <button role="menuitem" tabindex="-1" onclick={() => ask(d, 'testWake')}>
-                        <Icon name="wake" />Test waking
-                      </button>
-                    {/if}
+                    {@render powerItems(d, d.host, 'menuitem')}
                   </div>
                 {/if}
               </div>
             {/if}
             {#if row?.kind === 'busy'}
               <p class="osd" aria-hidden="true">{row.text}</p>
-            {:else if row?.kind === 'confirm'}
+            {:else if row?.kind === 'confirm' && !narrow.current}
               {@const action = row.action}
               {@const onkeydown = (e: KeyboardEvent) => e.key === 'Escape' && cancel(d)}
               <div class="osd confirm" role="group" aria-labelledby="ask-{d.id}" data-confirm={d.id}>
@@ -871,7 +981,13 @@
               </span>
             </div>
             <div class="actions">
-              {#if row?.kind === 'busy' || row?.kind === 'confirm' || row?.kind === 'schedule'}
+              {#if row?.kind === 'busy' && row.waking}
+                <button class="btn" aria-label="Stop waking {d.name}" onclick={() => start(d, async () => set(d.id, null))}>
+                  Stop
+                </button>
+              {:else if d.checking && !d.host}
+                <!-- Nothing to do until it's known whether it's there. -->
+              {:else if row?.kind === 'busy' || (row?.kind === 'confirm' && !narrow.current) || row?.kind === 'schedule'}
                 <!-- The screen says what's going on. -->
               {:else if waker}
                 <button class="btn" aria-label="Wake {d.name}" onclick={() => start(d, () => runWake(d))}>
@@ -901,8 +1017,43 @@
         </li>
       {/each}
     </ul>
+    {#if isPhoneApp}
+      <button class="btn quiet missing" onclick={usePc}>Missing a PC?</button>
+    {/if}
   {/if}
 </main>
+
+{#snippet powerItems(d: Device, host: HostInfo, role: 'menuitem' | undefined)}
+  {@const tabindex = role ? -1 : undefined}
+  <button {role} {tabindex} onclick={() => ask(d, 'sleep')}><Icon name="sleep" />Sleep</button>
+  <button {role} {tabindex} onclick={() => ask(d, 'restart')}><Icon name="restart" />Restart</button>
+  <button {role} {tabindex} onclick={() => ask(d, 'shutDown')}><Icon name="power" />Shut down</button>
+  {#if host.schedule || canTestWake(d)}
+    <div class="separator" role="separator"></div>
+  {/if}
+  {#if host.schedule}
+    <button {role} {tabindex} onclick={() => openSchedule(d)}><Icon name="clock" />Schedule</button>
+  {/if}
+  {#if canTestWake(d)}
+    <button {role} {tabindex} onclick={() => ask(d, 'testWake')}><Icon name="wake" />Test waking</button>
+  {/if}
+{/snippet}
+
+{#if sheet}
+  {@const { d, action } = sheet}
+  <Sheet label="Power options for {d.name}" onclose={closeSheet}>
+    {#if action}
+      <div class="ask" data-confirm={d.id}>
+        <p>{question(d, action)}</p>
+        <button class="btn primary" onclick={() => go(d, action)}>{labels[action]}</button>
+        <button class="btn" onclick={() => cancel(d)}>Cancel</button>
+      </div>
+    {:else if d.host}
+      <h2>{d.name}</h2>
+      <div class="menu-items">{@render powerItems(d, d.host, undefined)}</div>
+    {/if}
+  </Sheet>
+{/if}
 
 <style>
   main {
@@ -931,13 +1082,62 @@
     outline: none;
   }
 
-  header .btn {
+  .header-actions {
+    display: flex;
     margin-right: calc(-1 * var(--space-3));
+  }
+
+  header .btn {
+    padding-inline: var(--space-3);
     color: var(--text-muted);
   }
 
   header .btn:hover {
     color: var(--text);
+  }
+
+  main {
+    transition: translate 180ms ease-out;
+  }
+
+  main.pulled {
+    transition: none;
+  }
+
+  .pull {
+    position: fixed;
+    top: calc(env(safe-area-inset-top) + 16px);
+    left: 50%;
+    margin-left: -10px;
+    color: var(--text-muted);
+    opacity: calc(var(--pull) / 64);
+    rotate: calc(var(--pull) * 4deg);
+  }
+
+  .pull :global(svg) {
+    width: 20px;
+    height: 20px;
+  }
+
+  .pull.enough,
+  .pull.refreshing {
+    color: var(--accent);
+    opacity: 1;
+  }
+
+  .pull.refreshing,
+  .refresh.refreshing :global(svg) {
+    animation: turn 800ms linear infinite;
+  }
+
+  .refresh.refreshing {
+    opacity: 1;
+  }
+
+  @keyframes turn {
+    to {
+      rotate: 1turn;
+    }
   }
 
   .shared {
@@ -1185,7 +1385,8 @@
     background: var(--status-offline);
   }
 
-  .ready .status {
+  .ready .status,
+  .screen-off .status {
     background: var(--status-online);
   }
 
@@ -1209,7 +1410,13 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .busy .status {
+    main {
+      transition: none;
+    }
+
+    .busy .status,
+    .pull.refreshing,
+    .refresh.refreshing :global(svg) {
       animation: none;
     }
   }
@@ -1266,7 +1473,8 @@
     color: var(--text);
   }
 
-  .menu button {
+  .menu button,
+  .menu-items button {
     display: flex;
     align-items: center;
     gap: var(--space-3);
@@ -1279,17 +1487,58 @@
     cursor: pointer;
   }
 
-  .menu button :global(svg) {
+  .menu button :global(svg),
+  .menu-items button :global(svg) {
     color: var(--text-muted);
   }
 
   .menu button:hover,
+  .menu-items button:hover,
   .menu button:focus-visible {
     background: var(--surface-hover);
   }
 
   .menu button:focus-visible {
     outline-offset: -2px;
+  }
+
+  /* The same options in the sheet on a phone, across its whole width. */
+  .menu-items button {
+    width: 100%;
+    min-height: var(--touch-target);
+    font-size: 16px;
+  }
+
+  .menu-items .separator {
+    margin-inline: 0;
+  }
+
+  h2 {
+    margin: 0 0 var(--space-2);
+    padding: 0 var(--space-3);
+    font-family: var(--font-name);
+    font-size: var(--text-name);
+    font-stretch: 88%;
+    font-weight: 600;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+  }
+
+  .ask {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+
+  .ask p {
+    margin: 0 0 var(--space-2);
+    font-size: 16px;
+  }
+
+  .missing {
+    margin-top: var(--space-6);
+    margin-left: calc(-1 * var(--space-4));
+    color: var(--text-muted);
   }
 
   .separator {
@@ -1386,21 +1635,12 @@
       grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
       align-items: center;
       gap: var(--space-3);
+      /* As tall as with a button, so nothing moves when it goes away. */
+      min-height: 102px;
     }
 
     .screen {
       border-radius: var(--radius-sm);
-    }
-
-    /* Out over the label: the small screen is narrower than the menu. */
-    .menu {
-      right: auto;
-      left: 0;
-    }
-
-    /* A question needs the whole width. */
-    li:has(.confirm) .screen {
-      grid-column: 1 / -1;
     }
 
     .plate {
@@ -1414,14 +1654,10 @@
       height: 20px;
     }
 
+    /* The label beside it says the same. */
     .osd {
-      padding: var(--space-2);
-      font-size: var(--text-sm);
+      display: none;
     }
 
-    .confirm {
-      padding: var(--space-4);
-      font-size: var(--text-md);
-    }
   }
 </style>

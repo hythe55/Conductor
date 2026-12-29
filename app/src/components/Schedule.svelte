@@ -2,6 +2,7 @@
   import { untrack } from 'svelte'
   import { setSchedule, type HostUrl } from '../lib/api'
   import { Problem, toProblem } from '../lib/errors'
+  import { onBack } from '../lib/back'
   import { describe, EVERY_DAY, weekday, WEEKDAYS, WEEKENDS } from '../lib/schedule'
   import type { PowerAction, PowerSchedule } from '../lib/types'
   import Icon from './Icon.svelte'
@@ -78,6 +79,7 @@
   let dialog: HTMLDialogElement
   $effect(() => {
     dialog.showModal()
+    return onBack(() => onclose())
   })
 
   // Escape closes it.

@@ -14,6 +14,7 @@ use conductor_proto::{
     Device, HostInfo, PROTOCOL_VERSION, PowerRequest, PowerSchedule, ScheduleRequest, SessionRequest, SessionResponse,
     WakeInfo, WakeRequest,
 };
+use conductor_tailnet::Access;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -39,6 +40,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/session", post(create_session))
         .route("/api/wake", post(wake))
         .route("/api/wake/confirm", post(confirm_wake))
+        .route("/api/wake/screen", post(wake_screen))
         .route("/api/power", post(power))
         .route("/api/preview", get(preview))
         .route("/api/schedule", post(set_schedule))
@@ -83,8 +85,13 @@ async fn gate(
             return (StatusCode::FORBIDDEN, "Requests from this website aren't allowed.").into_response();
         }
     }
-    if !state.gate.allows(peer.ip()).await {
-        return (StatusCode::FORBIDDEN, "This device isn't allowed to connect.").into_response();
+    match state.gate.check(peer.ip()).await {
+        Access::Allowed => {}
+        Access::Refused => return (StatusCode::FORBIDDEN, "This device isn't allowed to connect.").into_response(),
+        Access::Unknown => {
+            let why = "Tailscale on this PC couldn't say whose device this is.";
+            return (StatusCode::SERVICE_UNAVAILABLE, why).into_response();
+        }
     }
     next.run(req).await
 }
@@ -134,7 +141,9 @@ async fn origin_allowed(state: &AppState, origin: &HeaderValue) -> bool {
 }
 
 async fn info(State(state): State<Arc<AppState>>) -> Json<HostInfo> {
-    Json(host_info(&state))
+    // Asking the graphics driver for displays can take a while, and would hold up everything else.
+    let info = tokio::task::spawn_blocking(move || host_info(&state)).await;
+    Json(info.expect("host_info doesn't panic"))
 }
 
 async fn devices(State(state): State<Arc<AppState>>, ConnectInfo(peer): ConnectInfo<SocketAddr>) -> Json<Vec<Device>> {
@@ -148,7 +157,7 @@ pub fn host_info(state: &AppState) -> HostInfo {
         version: env!("CARGO_PKG_VERSION").into(),
         protocol: PROTOCOL_VERSION,
         os: "windows".into(),
-        displays: crate::capture::displays().unwrap_or_default(),
+        displays: crate::displays::known(),
         controllers: state.controllers(),
         wake: Some(crate::wake::info()),
         preview: settings.previews,
@@ -157,6 +166,7 @@ pub fn host_info(state: &AppState) -> HostInfo {
         paste: true,
         sharp: true,
         ask: settings.ask,
+        screen_off: crate::power::screen_off(),
     }
 }
 
@@ -202,6 +212,17 @@ async fn wake(
 /// Called after a test wake brings this PC back, so waking it is offered from now on.
 async fn confirm_wake() -> Result<Json<WakeInfo>, (StatusCode, String)> {
     crate::wake::confirm().map(Json).map_err(|e| (StatusCode::CONFLICT, format!("{e:#}")))
+}
+
+/// Turns on this PC's screen and keeps it awake a few minutes, for someone who
+/// just woke it and is about to connect. Windows leaves the screen off after a
+/// wake over the network, and goes back to sleep two minutes later.
+async fn wake_screen(State(state): State<Arc<AppState>>, ConnectInfo(peer): ConnectInfo<SocketAddr>) -> StatusCode {
+    let name = state.device_name(peer.ip()).await;
+    tracing::info!("{name} asked to turn on the screen");
+    crate::power::stay_awake(&name);
+    crate::power::wake_screen();
+    StatusCode::NO_CONTENT
 }
 
 async fn power(

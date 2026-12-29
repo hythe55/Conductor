@@ -13,7 +13,9 @@ use tokio::net::TcpStream;
 use crate::cli::Status;
 use crate::memory::WakeMemory;
 
-const PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+/// The first packets to a PC can take a second or two while Tailscale finds a
+/// way to it, and a PC that just woke up is slow to answer.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 const SELF_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_RESPONSE: usize = 256 * 1024;
 

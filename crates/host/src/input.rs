@@ -71,6 +71,11 @@ fn vk(code: VIRTUAL_KEY, up: bool) -> INPUT {
     }
 }
 
+/// Moves the pointer a pixel and back, so Windows sees someone using the PC.
+pub fn nudge() {
+    send(&[mouse(MOUSEEVENTF_MOVE, 1, 0, 0), mouse(MOUSEEVENTF_MOVE, -1, 0, 0)]);
+}
+
 fn button_id(b: MouseButton) -> u8 {
     match b {
         MouseButton::Left => 0,

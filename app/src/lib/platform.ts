@@ -3,6 +3,7 @@ import { android, toBase64 } from './android'
 import { devices as fetchDevices, PORT, Unreachable } from './api'
 import { Problem, toProblem } from './errors'
 import type { FileSink } from './files'
+import { phone } from './phone'
 import type { ControlStatus, Device, NearbyPc, WakeAdapter } from './types'
 
 /** Running inside the Conductor app rather than a browser. */
@@ -13,27 +14,21 @@ export const isDesktopApp = isApp && /Windows/.test(navigator.userAgent)
 export const isPhoneApp = isApp && !isDesktopApp
 
 const PCS_KEY = 'conductor.pcs'
-const WAKE_DEVICES_KEY = 'conductor.wakeDevices'
+const DEVICES_KEY = 'conductor.devices'
 
 /**
- * The Android app has no way to ask Tailscale for devices when every PC is
- * asleep. Keep their last known wake information, but never their online state.
+ * The devices last listed, so they show straight away, and can be woken when
+ * every PC that could list them is asleep. Never says any of them is online.
  */
-export function rememberedWakeDevices(): Device[] {
+export function rememberedDevices(): Device[] {
   try {
-    const saved: unknown = JSON.parse(localStorage.getItem(WAKE_DEVICES_KEY) ?? '[]')
+    // Before 0.1.24, only those that can be woken were remembered.
+    const saved: unknown = JSON.parse(
+      localStorage.getItem(DEVICES_KEY) ?? localStorage.getItem('conductor.wakeDevices') ?? '[]',
+    )
     if (!Array.isArray(saved)) return []
     return saved
-      .filter(
-        (d) =>
-          d &&
-          typeof d.id === 'string' &&
-          typeof d.name === 'string' &&
-          typeof d.address === 'string' &&
-          d.wake &&
-          Array.isArray(d.wake.adapters) &&
-          d.wake.adapters.length > 0,
-      )
+      .filter((d) => d && typeof d.id === 'string' && typeof d.name === 'string' && typeof d.address === 'string')
       .map((d) => ({
         id: d.id,
         name: d.name,
@@ -42,7 +37,7 @@ export function rememberedWakeDevices(): Device[] {
         os: typeof d.os === 'string' ? d.os : 'windows',
         online: false,
         host: null,
-        wake: d.wake,
+        wake: Array.isArray(d.wake?.adapters) ? d.wake : undefined,
         isSelf: false,
         isYou: false,
       }))
@@ -51,19 +46,12 @@ export function rememberedWakeDevices(): Device[] {
   }
 }
 
-function rememberWakeDevices(list: Device[]) {
+/** Only the phone app needs them: elsewhere, the PC the page comes from always answers. */
+export function rememberDevices(list: Device[]) {
+  if (!isPhoneApp) return
   try {
-    const wakeable = list
-      .filter((d) => d.address && d.wake?.adapters.length)
-      .map((d) => ({
-        id: d.id,
-        name: d.name,
-        dnsName: d.dnsName,
-        address: d.address,
-        os: d.os,
-        wake: d.wake,
-      }))
-    localStorage.setItem(WAKE_DEVICES_KEY, JSON.stringify(wakeable))
+    const known = list.map(({ id, name, dnsName, address, os, wake }) => ({ id, name, dnsName, address, os, wake }))
+    localStorage.setItem(DEVICES_KEY, JSON.stringify(known))
   } catch {
     // The app still works while a PC is online.
   }
@@ -91,7 +79,6 @@ function rememberPcs(pcs: string[]) {
 function rememberAnswer(pc: string, list: Device[]) {
   const others = list.filter((d) => d.host && !d.isYou).map((d) => d.address)
   rememberPcs([pc, ...others, ...knownPcs()].slice(0, 16))
-  rememberWakeDevices(list)
 }
 
 /** Asks `pc` (a name or tailnet address) for the device list. */
@@ -137,8 +124,8 @@ interface LocalNetwork {
   ask(): void
   /** Checks physical Wi-Fi/Ethernet networks, excluding the Tailscale VPN. */
   canWake(adapters: string): boolean
-  /** Empty string on success; otherwise the Android socket or permission failure. */
-  wake(adapters: string): string
+  /** Answers with a `conductorwake` event: `id`, and `error` when nothing could be sent. */
+  wake(id: number, adapters: string): void
 }
 
 const localNetwork = (window as unknown as { ConductorNetwork?: LocalNetwork }).ConductorNetwork
@@ -172,11 +159,22 @@ export async function wakeLocally(adapters: WakeAdapter[]): Promise<void> {
   if (!localNetwork || !(await allowLocalNetwork())) {
     throw new Problem('Conductor needs local network access to wake this PC directly.')
   }
-  const error = localNetwork.wake(JSON.stringify(adapters))
-  if (error) {
-    throw new Problem(error)
-  }
+  const network = localNetwork
+  const id = ++lastWake
+  const error = await new Promise<string>((resolve) => {
+    const heard = (e: Event) => {
+      const answer = (e as CustomEvent<{ id: number; error: string }>).detail
+      if (answer.id !== id) return
+      window.removeEventListener('conductorwake', heard)
+      resolve(answer.error)
+    }
+    window.addEventListener('conductorwake', heard)
+    network.wake(id, JSON.stringify(adapters))
+  })
+  if (error) throw new Problem(error)
 }
+
+let lastWake = 0
 
 /** Updating the phone app from its GitHub releases. See AppUpdate.kt. */
 interface AppUpdate {
@@ -322,6 +320,7 @@ export async function writeClipboard(text: string): Promise<boolean> {
     () => true,
     () => false,
   )
+  if (phone) return phone.writeClipboard(text)
   try {
     await navigator.clipboard.writeText(text)
     return true

@@ -1,12 +1,22 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
+  import { isPaste } from '../lib/input'
   import type { ClientMsg } from '../lib/types'
+  import Icon from './Icon.svelte'
 
   // The phone's own keyboard types into a hidden text box. Whatever changes in
   // the box is replayed on the remote PC: new text as text, removed text as
   // Backspace. That copes with autocorrect and word suggestions, which rewrite
-  // text after it's typed. A row of keys the phone keyboard lacks sits above it.
+  // text after it's typed. Keys the phone keyboard lacks sit above it.
 
-  let { open = $bindable(false), send }: { open: boolean; send: (m: ClientMsg) => void } = $props()
+  interface Props {
+    open: boolean
+    send: (m: ClientMsg) => void
+    /** Called before anything pastes, to send this device's clipboard first. May take a moment. */
+    onpaste: () => Promise<void> | undefined
+  }
+
+  let { open = $bindable(false), send, onpaste }: Props = $props()
 
   // Something to delete, so Backspace on an empty box still reaches the remote PC.
   const FILLER = '  '
@@ -14,7 +24,13 @@
   let box: HTMLTextAreaElement
   let last = FILLER
   let composing = false
-  let held = $state<Set<string>>(new Set())
+  /**
+   * Ctrl, Shift, Alt and Windows keys that are on. `next` holds one down for
+   * the next key or click only. `locked` keeps it down until it's tapped again.
+   */
+  let held = $state.raw<Record<string, 'next' | 'locked'>>({})
+  /** The keys and shortcuts there's no room for in the rows. */
+  let more = $state(false)
   // Keys from a real keyboard that went down on the remote PC and haven't come up yet.
   const down = new Set<string>()
 
@@ -31,13 +47,57 @@
     last = FILLER
   }
 
-  function tap(code: string) {
-    const mods = [...held]
+  /** Runs `press` with the keys that are on held down around it. */
+  export function withModifiers(press: () => void) {
+    // Locked ones are down already.
+    const mods = Object.keys(held).filter((m) => held[m] === 'next')
     for (const m of mods) send({ t: 'key', code: m, down: true })
+    press()
+    for (const m of mods.reverse()) send({ t: 'key', code: m, down: false })
+    if (mods.length) held = Object.fromEntries(Object.entries(held).filter(([, how]) => how === 'locked'))
+  }
+
+  function press(code: string) {
     send({ t: 'key', code, down: true })
     send({ t: 'key', code, down: false })
-    for (const m of mods.reverse()) send({ t: 'key', code: m, down: false })
-    if (mods.length) held = new Set()
+  }
+
+  function tap(code: string) {
+    const only = Object.keys(held).join()
+    if (code === 'KeyV' && only === 'ControlLeft') paste(() => withModifiers(() => press(code)))
+    else withModifiers(() => press(code))
+  }
+
+  /** Sends this device's clipboard, then runs `keys`, which paste it. */
+  function paste(keys: () => void) {
+    const sending = onpaste()
+    // At once when it can be, so what's typed next stays after it.
+    if (sending) void sending.then(keys)
+    else keys()
+  }
+
+  /** A shortcut from the rows above the keyboard, whatever else is held. */
+  function shortcut(codes: string, sendFirst = codes === 'ControlLeft+KeyV') {
+    letGo()
+    const all = codes.split('+')
+    const run = () => {
+      for (const code of all) send({ t: 'key', code, down: true })
+      for (const code of all.toReversed()) send({ t: 'key', code, down: false })
+    }
+    if (sendFirst) paste(run)
+    else run()
+  }
+
+  /** The connection dropped, and the remote PC let go of every key with it. */
+  export function forget() {
+    stopRepeat()
+    held = {}
+    down.clear()
+  }
+
+  function letGo() {
+    for (const [code, how] of Object.entries(held)) if (how === 'locked') send({ t: 'key', code, down: false })
+    held = {}
   }
 
   const PUNCTUATION: Record<string, string> = {
@@ -72,7 +132,7 @@
       if (ch === '\n' || ch === '\t') {
         flush()
         tap(ch === '\n' ? 'Enter' : 'Tab')
-      } else if (held.size) {
+      } else if (Object.keys(held).length) {
         // Ctrl+C and friends need the key itself, not the character.
         const code = codeFor(ch)
         flush()
@@ -80,7 +140,7 @@
           run = ch
           continue
         }
-        if (ch !== ch.toLowerCase()) held = new Set([...held, 'ShiftLeft'])
+        if (ch !== ch.toLowerCase() && !held.ShiftLeft) held = { ...held, ShiftLeft: 'next' }
         tap(code)
       } else {
         run += ch
@@ -116,12 +176,20 @@
       down.add(e.code)
     }
     e.preventDefault()
-    send({ t: 'key', code: e.code, down: e.type === 'keydown' })
+    const { code, type } = e
+    const sending = type === 'keydown' && !e.repeat && isPaste(e) ? onpaste() : undefined
+    if (sending) {
+      // The keys may be let go before the clipboard is there, so they're pressed afresh.
+      down.delete(code)
+      void sending.then(() => shortcut('ControlLeft+KeyV', false))
+    } else send({ t: 'key', code, down: type === 'keydown' })
   }
 
   function onBlur() {
     open = false
-    held = new Set()
+    more = false
+    stopRepeat()
+    letGo()
     for (const code of down) send({ t: 'key', code, down: false })
     down.clear()
   }
@@ -141,23 +209,124 @@
   })
 
   function toggle(code: string) {
-    const next = new Set(held)
-    if (next.has(code)) next.delete(code)
-    else next.add(code)
+    const how = held[code]
+    const next = { ...held }
+    delete next[code]
+    if (!how) next[code] = 'next'
+    else if (how === 'next' && code === 'MetaLeft') {
+      // On its own, it opens the Start menu.
+      press(code)
+    } else if (how === 'next') {
+      send({ t: 'key', code, down: true })
+      next[code] = 'locked'
+    } else send({ t: 'key', code, down: false })
     held = next
   }
 
-  const keys: { label: string; name?: string; code: string; modifier?: boolean }[] = [
-    { label: 'Esc', name: 'Escape', code: 'Escape' },
-    { label: 'Tab', code: 'Tab' },
-    { label: 'Ctrl', code: 'ControlLeft', modifier: true },
-    { label: 'Alt', code: 'AltLeft', modifier: true },
-    { label: 'Win', name: 'Windows key', code: 'MetaLeft', modifier: true },
-    { label: '←', name: 'Left arrow', code: 'ArrowLeft' },
-    { label: '↑', name: 'Up arrow', code: 'ArrowUp' },
-    { label: '↓', name: 'Down arrow', code: 'ArrowDown' },
-    { label: '→', name: 'Right arrow', code: 'ArrowRight' },
+  // Arrows and Delete repeat while they're held, like on a real keyboard.
+  let repeat: number | undefined
+  let repeated = false
+
+  function onKeyDown(k: Key) {
+    stopRepeat()
+    repeated = false
+    if (k.kind !== 'repeat') return
+    const { code } = k
+    repeat = window.setTimeout(() => {
+      repeated = true
+      repeat = window.setInterval(() => tap(code), 50)
+    }, 400)
+  }
+
+  function stopRepeat() {
+    clearTimeout(repeat)
+    clearInterval(repeat)
+    repeat = undefined
+  }
+
+  $effect(() => () => {
+    stopRepeat()
+    untrack(letGo)
+  })
+
+  interface Key {
+    label: string
+    name?: string
+    /** What it does: hold a key down for the next one, repeat while held, or press several at once. */
+    kind?: 'modifier' | 'repeat' | 'shortcut'
+    code: string
+  }
+
+  const rows: Key[][] = [
+    [
+      { label: 'Esc', name: 'Escape', code: 'Escape' },
+      { label: 'Tab', code: 'Tab' },
+      { label: 'Ctrl', kind: 'modifier', code: 'ControlLeft' },
+      { label: 'Shift', kind: 'modifier', code: 'ShiftLeft' },
+      { label: 'Alt', kind: 'modifier', code: 'AltLeft' },
+      { label: 'Win', name: 'Windows key', kind: 'modifier', code: 'MetaLeft' },
+    ],
+    [
+      { label: 'Copy', kind: 'shortcut', code: 'ControlLeft+KeyC' },
+      { label: 'Paste', kind: 'shortcut', code: 'ControlLeft+KeyV' },
+      { label: '←', name: 'Left arrow', kind: 'repeat', code: 'ArrowLeft' },
+      { label: '↑', name: 'Up arrow', kind: 'repeat', code: 'ArrowUp' },
+      { label: '↓', name: 'Down arrow', kind: 'repeat', code: 'ArrowDown' },
+      { label: '→', name: 'Right arrow', kind: 'repeat', code: 'ArrowRight' },
+      { label: 'Del', name: 'Delete', kind: 'repeat', code: 'Delete' },
+    ],
   ]
+
+  const ctrl = (label: string, key: string): Key => ({ label, kind: 'shortcut', code: `ControlLeft+${key}` })
+  const win = (label: string, key: string): Key => ({ label, kind: 'shortcut', code: `MetaLeft+${key}` })
+
+  const moreKeys: { name: string; keys: Key[] }[] = [
+    {
+      name: 'Editing',
+      keys: [
+        ctrl('Cut', 'KeyX'),
+        ctrl('Undo', 'KeyZ'),
+        ctrl('Redo', 'KeyY'),
+        ctrl('Select all', 'KeyA'),
+        ctrl('Find', 'KeyF'),
+        ctrl('Save', 'KeyS'),
+      ],
+    },
+    {
+      name: 'Windows',
+      keys: [
+        { label: 'Start', kind: 'shortcut', code: 'MetaLeft' },
+        { label: 'Last app', kind: 'shortcut', code: 'AltLeft+Tab' },
+        win('Task view', 'Tab'),
+        win('Desktop', 'KeyD'),
+        win('Files', 'KeyE'),
+        { label: 'Close app', kind: 'shortcut', code: 'AltLeft+F4' },
+        { label: 'Screenshot', kind: 'shortcut', code: 'MetaLeft+ShiftLeft+KeyS' },
+        { label: 'Task Manager', kind: 'shortcut', code: 'ControlLeft+ShiftLeft+Escape' },
+      ],
+    },
+    {
+      name: 'Keys',
+      keys: [
+        { label: 'Home', code: 'Home' },
+        { label: 'End', code: 'End' },
+        { label: 'PgUp', name: 'Page up', kind: 'repeat', code: 'PageUp' },
+        { label: 'PgDn', name: 'Page down', kind: 'repeat', code: 'PageDown' },
+        { label: 'Ins', name: 'Insert', code: 'Insert' },
+        { label: 'PrtSc', name: 'Print screen', code: 'PrintScreen' },
+        { label: 'Menu', name: 'Menu key', code: 'ContextMenu' },
+        ...Array.from({ length: 12 }, (_, i) => ({ label: `F${i + 1}`, code: `F${i + 1}` })),
+      ],
+    },
+  ]
+
+  function onKeyClick(k: Key) {
+    if (k.kind === 'modifier') return toggle(k.code)
+    if (k.kind === 'shortcut') return shortcut(k.code)
+    // Held down, it has been pressed already.
+    if (repeated) repeated = false
+    else tap(k.code)
+  }
 </script>
 
 <textarea
@@ -179,30 +348,53 @@
   onblur={onBlur}
 ></textarea>
 
+{#snippet key(k: Key)}
+  <button
+    class="key"
+    class:locked={held[k.code] === 'locked'}
+    tabindex="-1"
+    aria-label={held[k.code] === 'locked' ? `${k.name ?? k.label}, locked` : k.name}
+    aria-pressed={k.kind === 'modifier' ? !!held[k.code] : undefined}
+    onmousedown={(e) => e.preventDefault()}
+    onpointerdown={() => onKeyDown(k)}
+    onpointerup={stopRepeat}
+    onpointercancel={stopRepeat}
+    onpointerleave={stopRepeat}
+    oncontextmenu={(e) => e.preventDefault()}
+    onclick={() => onKeyClick(k)}>{k.label}</button
+  >
+{/snippet}
+
 {#if open}
   <!-- Taps here must not take focus from the text box, or the phone keyboard closes. -->
   <!-- svelte-ignore a11y_interactive_supports_focus -->
   <div class="keys" role="toolbar" aria-label="More keys" onpointerdown={(e) => e.preventDefault()}>
-    {#each keys as k (k.code)}
-      {#if k.modifier}
-        <button
-          class="key"
-          tabindex="-1"
-          aria-label={k.name}
-          aria-pressed={held.has(k.code)}
-          onmousedown={(e) => e.preventDefault()}
-          onclick={() => toggle(k.code)}>{k.label}</button
-        >
-      {:else}
-        <button
-          class="key"
-          tabindex="-1"
-          aria-label={k.name}
-          onmousedown={(e) => e.preventDefault()}
-          onclick={() => tap(k.code)}>{k.label}</button
-        >
-      {/if}
-    {/each}
+    {#if more}
+      <div class="more">
+        {#each moreKeys as group (group.name)}
+          <div class="group" role="group" aria-label={group.name}>
+            {#each group.keys as k (k.code)}{@render key(k)}{/each}
+          </div>
+        {/each}
+      </div>
+    {/if}
+    <div class="rows">
+      {#each rows as row, i (i)}
+        <div class="row">
+          {#each row as k (k.code)}{@render key(k)}{/each}
+          {#if i === 0}
+            <button
+              class="key"
+              tabindex="-1"
+              aria-label="More keys"
+              aria-expanded={more}
+              onmousedown={(e) => e.preventDefault()}
+              onclick={() => (more = !more)}><Icon name="more" /></button
+            >
+          {/if}
+        </div>
+      {/each}
+    </div>
   </div>
 {/if}
 
@@ -228,29 +420,84 @@
     right: 0;
     bottom: 0;
     display: flex;
-    gap: var(--space-1);
+    flex-direction: column;
+    /* The menu handle stays in reach above them. */
+    max-height: calc(100% - 32px);
     padding: var(--space-1) max(var(--space-1), env(safe-area-inset-right)) var(--space-1)
       max(var(--space-1), env(safe-area-inset-left));
-    overflow-x: auto;
     background: var(--overlay-solid);
     border-top: 1px solid var(--overlay-border);
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: manipulation;
+  }
+
+  /* Two rows on a phone held upright, side by side where there's width for it. */
+  .rows {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-1);
+  }
+
+  .row {
+    flex: 1 1 340px;
+    display: flex;
+    gap: var(--space-1);
+    min-width: 0;
+  }
+
+  .more {
+    min-height: 0;
+    max-height: 232px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    margin-bottom: var(--space-1);
+    padding-bottom: var(--space-1);
+    border-bottom: 1px solid var(--overlay-border);
+  }
+
+  .group {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+    gap: var(--space-1);
+  }
+
+  .group + .group {
+    margin-top: var(--space-3);
   }
 
   .key {
     flex: 1 1 0;
+    display: grid;
+    place-items: center;
     min-width: 0;
     height: var(--touch-target);
-    padding: 0 var(--space-2);
+    padding: 0 2px;
     border: 0;
     border-radius: var(--radius-sm);
     background: var(--overlay-hover);
     color: var(--overlay-text);
     font: inherit;
+    line-height: 1.2;
     cursor: pointer;
+  }
+
+  .key:active,
+  .key[aria-expanded='true'] {
+    background: var(--overlay-border-strong);
   }
 
   .key[aria-pressed='true'] {
     background: var(--overlay-text);
     color: var(--stream-bg);
+  }
+
+  /* Stays down until it's tapped again. */
+  .key.locked {
+    background: var(--overlay-accent);
+    color: var(--overlay-accent-text);
+    text-decoration: underline;
+    text-underline-offset: 3px;
   }
 </style>

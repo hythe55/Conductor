@@ -29,9 +29,11 @@ Download the latest installer from [Releases](https://github.com/hythe55/Conduct
 
 Windows may warn that the installer is from an unknown publisher, because it isn't code-signed yet. Choose **More info**, then **Run anyway**.
 
-Once Conductor has discovered a PC and tested that it can wake, the Android app remembers its wake information. Even when all PCs are asleep, the phone can wake one directly if it is connected to the same local Wi-Fi. On other networks, Conductor needs an online PC on the sleeping machine’s LAN to relay the magic packet. Wake-on-LAN depends on the sleeping PC’s hardware and power settings; it does not work over the Tailscale VPN by itself.
+Once Conductor has discovered a PC and tested that it can wake, the Android app remembers its wake information. Even when all PCs are asleep, the phone can wake one directly if it is connected to the same local Wi-Fi. On other networks, Conductor needs an online PC on the sleeping machine’s LAN to relay the magic packet. Wake-on-LAN depends on the sleeping PC’s hardware and power settings; it does not work over the Tailscale VPN by itself. Some laptops stay on while they look asleep, with only the screen off: a wake signal, or connecting, turns the screen back on.
 
-To control your PCs from an Android phone or tablet, download `Conductor_<version>_android-arm64.apk` from the same release and open it. Android asks you to allow installs from your browser or file manager the first time. A phone can't list the devices on your tailnet itself, so the first time the app opens, it looks for a PC with Conductor on the same Wi-Fi and asks that one. If none answers, it asks for the name of one of your PCs. PCs can stop answering in Settings. The Android app doesn't update itself yet: install a newer APK over it. It controls PCs but can't be controlled.
+In the Android app, pull down from the top to look for your PCs again. The keyboard, touch gestures and disconnecting are in the menu at the top of a session, which going back opens too.
+
+To control your PCs from an Android phone or tablet, download `Conductor_<version>_android-arm64.apk` from the same release and open it. Android asks you to allow installs from your browser or file manager the first time. A phone can't list the devices on your tailnet itself, so the first time the app opens, it looks for a PC with Conductor on the same Wi-Fi and asks that one. If none answers, it asks for the name of one of your PCs. PCs can stop answering in Settings. The app says when a newer version is out and installs it once you allow it. It controls PCs but can't be controlled.
 
 ## Use it from a browser
 
@@ -40,7 +42,7 @@ Every PC running Conductor also serves the web client on your tailnet. Open `htt
 ## Security
 
 - A PC only accepts connections from devices that belong to the same Tailscale user as the PC itself. Conductor asks the local Tailscale service who is connecting; there are no passwords to leak.
-- The firewall rule the installer adds only admits Tailscale addresses.
+- The installer adds two firewall rules. One admits only Tailscale addresses. The other admits wake signals (UDP port 9) from the local network, which can only turn on the PC's screen.
 - Requests from websites other than Conductor itself are refused, so a page you visit can't talk to your PCs through your browser.
 - Video, audio and input are encrypted end to end by WebRTC, inside Tailscale's own encryption.
 

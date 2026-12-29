@@ -51,6 +51,8 @@ export interface HostInfo {
    * session can take a while. A refusal is a 409 with a sentence saying why. From 0.1.12.
    */
   ask?: boolean
+  /** The PC is on, but its screen isn't. A session turns it on. From 0.1.24. */
+  screenOff?: boolean
 }
 
 /** Something a PC does on its own at a set time, unless it's in use. */
@@ -94,6 +96,8 @@ export interface Device {
   wake?: WakeInfo
   isSelf: boolean
   isYou: boolean
+  /** Not heard from yet since the page opened. Only set here, never by hosts. */
+  checking?: boolean
 }
 
 export interface ControlStatus {
@@ -166,6 +170,8 @@ export type ClientMsg =
 export type HostMsg =
   | { t: 'hello'; host: HostInfo; display: string }
   | { t: 'displays'; displays: DisplayInfo[]; active: string; window?: ShownWindow }
+  /** The remote PC's screen went off, and it's turning it back on, or it's on again. From 0.1.24. */
+  | { t: 'screen'; on: boolean }
   /** The windows open on the remote PC, frontmost first. */
   | { t: 'windows'; windows: WindowInfo[] }
   | { t: 'stats'; bitrateKbps: number; fps: number; width: number; height: number; encoder: string }

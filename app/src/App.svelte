@@ -2,6 +2,7 @@
   import Home from './views/Home.svelte'
   import Settings from './views/Settings.svelte'
   import Stream from './views/Stream.svelte'
+  import { onBack } from './lib/back'
   import type { HostInfo } from './lib/types'
 
   interface Target {
@@ -13,22 +14,18 @@
 
   let view = $state<View>({ name: 'home' })
 
-  // Each screen gets a history entry so the back button and gesture work.
+  let left: (() => void) | undefined
+
+  // The back button and gesture lead home from every other screen.
   function go(next: View) {
     view = next
-    history.pushState({ view: next.name }, '')
+    left = onBack(() => (view = { name: 'home' }))
   }
 
   function back() {
-    if (history.state?.view) history.back()
-    else view = { name: 'home' }
+    left?.()
+    view = { name: 'home' }
   }
-
-  $effect(() => {
-    const onPop = () => (view = { name: 'home' })
-    window.addEventListener('popstate', onPop)
-    return () => window.removeEventListener('popstate', onPop)
-  })
 
   // A file dropped anywhere nothing takes it would open in place of the app.
   $effect(() => {

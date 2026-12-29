@@ -128,6 +128,9 @@ pub struct HostInfo {
     /// Conflict and a sentence saying why. Hosts from 0.1.12.
     #[serde(default)]
     pub ask: bool,
+    /// The PC is on, but its screen isn't. A session turns it on. Hosts from 0.1.24.
+    #[serde(default)]
+    pub screen_off: bool,
 }
 
 /// Something a PC does on its own at a set time, unless it's in use.
@@ -415,6 +418,10 @@ pub enum HostMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         window: Option<ShownWindow>,
     },
+    /// This PC's screen went off or came back on. There's no picture while
+    /// it's off, and the host is turning it on. Hosts from 0.1.24.
+    #[serde(rename_all = "camelCase")]
+    Screen { on: bool },
     /// The windows open on this PC, frontmost first.
     #[serde(rename_all = "camelCase")]
     Windows { windows: Vec<WindowInfo> },

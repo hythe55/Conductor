@@ -1,9 +1,60 @@
-//! Human-readable monitor names through the DisplayConfig API.
+//! Human-readable monitor names through the DisplayConfig API, and the
+//! displays as other devices are told about them.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
+use conductor_proto::DisplayInfo;
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::ERROR_SUCCESS;
+
+/// How long a list of displays counts as current.
+const FRESH_FOR: Duration = Duration::from_secs(3);
+
+struct Known {
+    list: Vec<DisplayInfo>,
+    at: Option<Instant>,
+    refreshing: bool,
+}
+
+static KNOWN: Mutex<Known> = Mutex::new(Known { list: Vec::new(), at: None, refreshing: false });
+
+/// This PC's displays, without making whoever asks wait. Listing them can wake
+/// up a laptop's second graphics card, which takes longer than other devices
+/// wait before deciding this PC is offline. So an older list is given out while
+/// a new one is made.
+pub fn known() -> Vec<DisplayInfo> {
+    {
+        let mut known = KNOWN.lock().unwrap();
+        if known.at.is_some_and(|at| at.elapsed() < FRESH_FOR) || known.refreshing {
+            return known.list.clone();
+        }
+        known.refreshing = true;
+        if !known.list.is_empty() {
+            let list = known.list.clone();
+            drop(known);
+            std::thread::spawn(refresh);
+            return list;
+        }
+    }
+    refresh();
+    KNOWN.lock().unwrap().list.clone()
+}
+
+fn refresh() {
+    let list = crate::capture::displays().unwrap_or_else(|e| {
+        tracing::warn!("listing displays: {e:#}");
+        Vec::new()
+    });
+    let mut known = KNOWN.lock().unwrap();
+    // Some monitors go away while they're off, and come back once someone connects.
+    if !list.is_empty() || !crate::power::screen_off() {
+        known.list = list;
+    }
+    known.at = Some(Instant::now());
+    known.refreshing = false;
+}
 
 fn wide(s: &[u16]) -> String {
     let len = s.iter().position(|&c| c == 0).unwrap_or(s.len());

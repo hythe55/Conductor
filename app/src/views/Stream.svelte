@@ -1,8 +1,10 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte'
   import { Problem } from '../lib/errors'
+  import { onBack } from '../lib/back'
   import { attachDesktopInput } from '../lib/input'
   import { RemoteSession, type SessionState, type Stats } from '../lib/session'
+  import { onNetworkChange, phone, phoneClipboard } from '../lib/phone'
   import { readClipboard, shortcutStatus, stillHoldsImage, takeShortcuts, writeClipboard } from '../lib/platform'
   import { share } from '../lib/share.svelte'
   import { attachTouchInput } from '../lib/touch'
@@ -18,6 +20,7 @@
   let surface: HTMLDivElement
   let pointer: HTMLDivElement
   let keyboard: Keyboard
+  let handle = $state<Handle>()
   let picker: HTMLInputElement
   // The view is created per connection, so the initial props are all it needs.
   const start = untrack(() => ({
@@ -45,6 +48,9 @@
   // Said on the handle for a moment when the shown window goes away.
   let windowGoneNote = $state(false)
   let windowGoneTimer: number | undefined
+  // The remote PC's screen was off, and is being turned on. `slow` once that takes a while.
+  let waking = $state<{ slow: boolean } | null>(null)
+  let wakingTimer: number | undefined
   let panelOpen = $state(false)
   let showStats = $state(false)
   let stats = $state<Stats | null>(null)
@@ -154,14 +160,37 @@
   let sharedText: string | null = null
   let notCopiedHere: string | null = null
 
+  // The host doesn't take more than this.
+  const CLIPBOARD_MAX = 120 * 1024
+
   function shareClipboard(text: string | null) {
-    // The host doesn't take more than this either.
-    if (text == null || text === sharedText || text.length > 120 * 1024) return
+    if (text == null || text === sharedText || text.length > CLIPBOARD_MAX) return
     sharedText = text
     session.send({ t: 'clipboard', text })
   }
 
+  // When something was last copied on the remote PC, so an older copy on this phone doesn't replace it.
+  let copiedThereAt = 0
+
+  /** Sends what was copied on this device, if it can be read, right before it's pasted on the remote PC. */
+  function sendClipboard(): Promise<void> | undefined {
+    if (phone) {
+      const clip = phoneClipboard()
+      if (!clip || (clip.at && clip.at <= copiedThereAt)) return
+      if (clip.text.length > CLIPBOARD_MAX) {
+        transfers.failure = {
+          chip: 'Too much text to paste',
+          problem: new Problem('That’s more text than can be pasted at once. Paste it in parts, or send it as a file.'),
+        }
+      } else shareClipboard(clip.text)
+      return
+    }
+    // Browsers ask the person first, and only offer it on https pages.
+    return navigator.clipboard?.readText?.().then(shareClipboard, () => {})
+  }
+
   async function copyHere(text: string) {
+    copiedThereAt = Date.now()
     sharedText = text
     notCopiedHere = (await writeClipboard(text)) ? null : text
   }
@@ -195,6 +224,10 @@
       onState(s, e) {
         phase = s
         if (e) error = e
+        if (s !== 'connected') {
+          setWaking(false)
+          keyboard?.forget()
+        }
         if (s === 'connected') sendShared()
       },
       onStream(stream) {
@@ -209,6 +242,7 @@
         if (msg.t === 'displays') {
           // The picture is back, so whatever went wrong with it is over.
           error = null
+          setWaking(false)
           displays = msg.displays
           activeDisplay = msg.active
           if (msg.window) restoring = null
@@ -226,7 +260,11 @@
             shownWindow = null
             windowGone()
           }
+        } else if (msg.t === 'screen') {
+          setWaking(!msg.on)
+          if (!msg.on) error = null
         } else if (msg.t === 'error') {
+          setWaking(false)
           error = new Problem(`Couldn’t show the screen of ${info.name}. Try another display, or reconnect.`, msg.message)
         } else if (msg.t === 'clipboard') {
           void copyHere(msg.text)
@@ -235,6 +273,10 @@
         } else if (msg.t === 'route') {
           onRoute(msg.route)
         } else if (msg.t === 'filesCopied') {
+          if (msg.files.length) {
+            copiedThereAt = Date.now()
+            sharedText = null
+          }
           transfers.hostCopied(msg.offer, msg.files, msg.folders, !!msg.image)
         } else if (msg.t === 'pasted') {
           transfers.hostPasted(msg.id, msg.message)
@@ -254,6 +296,33 @@
     start.asks,
   )
   session.connect()
+
+  function setWaking(on: boolean) {
+    clearTimeout(wakingTimer)
+    waking = on ? { slow: false } : null
+    if (on) wakingTimer = window.setTimeout(() => (waking = { slow: true }), 15_000)
+  }
+
+  // Going back opens the menu rather than leaving at once, which a finger that
+  // starts at the edge of the screen would do by accident. It closes it too.
+  $effect(() => {
+    if (!hasVideo || phase === 'failed') return
+    let off: () => void
+    const listen = () => {
+      off = onBack(() => {
+        if (!panelOpen) panelOpen = true
+        else if (!handle?.back()) panelOpen = false
+        listen()
+      })
+    }
+    listen()
+    return () => off()
+  })
+
+  $effect(() => {
+    phone?.session(true)
+    return () => phone?.session(false)
+  })
 
   function chord(e: KeyboardEvent, key: string) {
     return e.ctrlKey && e.altKey && e.shiftKey && e.code === key
@@ -289,6 +358,7 @@
     const detachDesktop = attachDesktopInput(surface, video, send, {
       localShortcut,
       onPaste: shareClipboard,
+      sendClipboard: phone ? () => void sendClipboard() : undefined,
       onPasteFiles: info.paste ? pasteFiles : undefined,
       pen: !!info.pen,
     })
@@ -300,6 +370,8 @@
       onTap: () => {
         if (cursor === 'text' && !keyboardOpen) keyboard.show()
       },
+      holds: () => holds,
+      clicking: (click) => keyboard.withModifiers(click),
     })
     surface.focus()
     return () => {
@@ -319,7 +391,11 @@
   })
 
   $effect(() => {
-    const onVisibility = () => session.send({ t: 'setPaused', paused: document.hidden })
+    const onVisibility = () => {
+      session.send({ t: 'setPaused', paused: document.hidden })
+      if (!document.hidden) session.resume()
+    }
+    const offNetwork = onNetworkChange(() => session.resume())
     const onFullscreen = () => (fullscreen = !!document.fullscreenElement)
     const onFocus = () => void syncClipboard()
     const onShare = () => phase === 'connected' && sendShared()
@@ -328,6 +404,7 @@
     window.addEventListener('focus', onFocus)
     window.addEventListener('conductorshare', onShare)
     return () => {
+      offNetwork()
       document.removeEventListener('visibilitychange', onVisibility)
       document.removeEventListener('fullscreenchange', onFullscreen)
       window.removeEventListener('focus', onFocus)
@@ -366,6 +443,27 @@
     session.send({ t: 'setAudio', enabled: sound })
     if (sound) playSound()
     else soundLater?.abort()
+  }
+
+  // Touching and holding right-clicks unless turned off, which is remembered.
+  const HOLD_KEY = 'conductor.holdToRightClick'
+  let holds = $state(savedHolds())
+
+  function savedHolds() {
+    try {
+      return localStorage.getItem(HOLD_KEY) !== 'off'
+    } catch {
+      return true
+    }
+  }
+
+  function toggleHolds() {
+    holds = !holds
+    try {
+      localStorage.setItem(HOLD_KEY, holds ? 'on' : 'off')
+    } catch {
+      // Not remembered; it still changed.
+    }
   }
 
   function savedSharp() {
@@ -508,6 +606,7 @@
   onDestroy(() => {
     clearTimeout(relayTimer)
     clearTimeout(windowGoneTimer)
+    clearTimeout(wakingTimer)
     soundLater?.abort()
     transfers.stop()
     session.close()
@@ -519,6 +618,7 @@
 
   // What the handle says, most important first.
   const notice = $derived.by(() => {
+    if (hasVideo && waking) return { chip: 'Turning on the screen…' }
     if (hasVideo && error) return { chip: 'Can’t show this display', problem: error, warning: true }
     if (transfers.notice) return transfers.notice
     if (windowGoneNote) return { chip: 'Window closed or minimized' }
@@ -597,7 +697,7 @@
     </svg>
   </div>
 
-  <Keyboard bind:this={keyboard} bind:open={keyboardOpen} send={(m) => session.send(m)} />
+  <Keyboard bind:this={keyboard} bind:open={keyboardOpen} send={(m) => session.send(m)} onpaste={sendClipboard} />
 
   <input
     bind:this={picker}
@@ -630,7 +730,15 @@
     </div>
   {:else if !hasVideo}
     <div class="notice quiet" aria-live="polite">
-      <p>{start.asks ? `Waiting for someone at ${info.name} to allow it…` : `Connecting to ${info.name}…`}</p>
+      <p>
+        {#if waking?.slow}
+          The screen of {info.name} is still off. If this lasts, press a key or the power button at the PC.
+        {:else if waking}
+          Turning on the screen of {info.name}…
+        {:else}
+          {start.asks ? `Waiting for someone at ${info.name} to allow it…` : `Connecting to ${info.name}…`}
+        {/if}
+      </p>
     </div>
   {/if}
 
@@ -662,6 +770,7 @@
 
   {#if phase !== 'failed'}
     <Handle
+      bind:this={handle}
       bind:open={panelOpen}
       {quality}
       reconnecting={phase === 'reconnecting'}
@@ -688,6 +797,8 @@
       ontogglesound={toggleSound}
       ontogglehidescreen={toggleHideScreen}
       onsetsharp={setSharp}
+      {holds}
+      ontoggleholds={toggleHolds}
       onkeyboard={coarse ? () => keyboard.show() : undefined}
       onsendfiles={() => picker.click()}
       onstopsending={() => transfers.stopSending()}
@@ -730,6 +841,19 @@
     left: 0;
     margin: -1.5px 0 0 -1.5px;
     pointer-events: none;
+  }
+
+  /* The finger has been held long enough that letting go right-clicks. */
+  .pointer:global(.held)::after {
+    content: '';
+    position: absolute;
+    top: -14px;
+    left: -14px;
+    width: 32px;
+    height: 32px;
+    border: 2px solid #fff;
+    border-radius: 50%;
+    box-shadow: 0 0 0 1px #000, inset 0 0 0 1px #000;
   }
 
   /* Each shape sits with the point it acts at over the remote pointer. */

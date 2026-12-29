@@ -3,6 +3,7 @@
   import Icon from './Icon.svelte'
   import ProblemText from './ProblemText.svelte'
   import type { Problem } from '../lib/errors'
+  import { isPhoneApp } from '../lib/platform'
   import type { DisplayInfo, ShownWindow, WindowInfo } from '../lib/types'
 
   /** Status shown on the handle; a problem is explained at the top of the menu. */
@@ -50,6 +51,9 @@
     ontogglesound: () => void
     ontogglehidescreen: () => void
     onsetsharp: (sharp: boolean) => void
+    /** Touching and holding right-clicks. */
+    holds: boolean
+    ontoggleholds: () => void
     /** Opens the on-screen keyboard. Only given where there's no real one. */
     onkeyboard?: () => void
     onsendfiles: () => void
@@ -86,6 +90,8 @@
     ontogglesound,
     ontogglehidescreen,
     onsetsharp,
+    holds,
+    ontoggleholds,
     onkeyboard,
     onsendfiles,
     onstopsending,
@@ -95,7 +101,8 @@
   }: Props = $props()
 
   const coarse = window.matchMedia('(pointer: coarse)').matches
-  const canFullscreen = document.fullscreenEnabled
+  // The phone app always fills the screen.
+  const canFullscreen = document.fullscreenEnabled && !isPhoneApp
 
   let panel = $state<HTMLDivElement>()
   let panelWidth = $state(0)
@@ -190,8 +197,9 @@
     if (quality === 'poor') wake()
   })
 
-  // The menu, or the list of windows that replaces it at the same width.
-  let view = $state<'menu' | 'windows'>('menu')
+  // The menu, or the list of windows or touch gestures that replaces it at the same width.
+  type View = 'menu' | 'windows' | 'gestures'
+  let view = $state<View>('menu')
   let menuWidth = $state(0)
 
   // Focus moves into the menu when it opens. The session view takes it back when the menu closes.
@@ -200,14 +208,32 @@
     else view = 'menu'
   })
 
-  async function showView(next: 'menu' | 'windows') {
-    if (next === 'windows') menuWidth = panelWidth
+  async function showView(next: View) {
+    const from = view
+    if (next !== 'menu') menuWidth = panelWidth
     view = next
     if (next === 'windows') onlistwindows?.()
     await tick()
-    const to = next === 'menu' ? panel?.querySelector<HTMLElement>('#show-window') : null
+    const to = next === 'menu' ? panel?.querySelector<HTMLElement>(`#show-${from}`) : null
     ;(to ?? panel?.querySelector<HTMLElement>('[role^="menuitem"]'))?.focus()
   }
+
+  /** From the list of windows or gestures, goes back to the menu. False when that's where it is. */
+  export function back() {
+    if (view === 'menu') return false
+    void showView('menu')
+    return true
+  }
+
+  const gestures = $derived([
+    ['Move the pointer', 'Drag'],
+    ['Click', 'Tap'],
+    ['Right-click', holds ? 'Tap with two fingers, or touch and hold' : 'Tap with two fingers'],
+    ['Drag something', 'Tap, then touch again and drag'],
+    ['Scroll', 'Drag with two fingers'],
+    ['Zoom in', 'Pinch'],
+    ['Middle-click', 'Tap with three fingers'],
+  ])
 
   // The arrow keys also reach the details of a problem shown above the menu.
   function items(): HTMLElement[] {
@@ -233,9 +259,8 @@
         break
       case 'Escape':
         e.preventDefault()
-        // From the list of windows, back to the menu.
-        if (view === 'windows') void showView('menu')
-        else open = false
+        // From the list of windows or gestures, back to the menu.
+        if (!back()) open = false
         return
       case 'Tab':
         e.preventDefault()
@@ -320,7 +345,7 @@
     bind:offsetWidth={panelWidth}
     class="panel"
     style:left="{panelLeft}px"
-    style:width={view === 'windows' ? `${menuWidth}px` : null}
+    style:width={view !== 'menu' ? `${menuWidth}px` : null}
     onkeydown={onPanelKey}
   >
     {#if problem}
@@ -353,6 +378,33 @@
       </div>
       <!-- Empty, and hidden, while windows are listed. -->
       <p class="note" class:waiting={windows === null} role="status">{#if windows === null}Looking for windows…{:else if windows.length === 0}No windows are open on {pc}.{/if}</p>
+    {:else if view === 'gestures'}
+      <div role="menu" aria-label="Touch gestures">
+        <div class="group" role="group">
+          <button class="item" role="menuitem" tabindex="-1" onclick={() => showView('menu')}>
+            <span class="check"><Icon name="back" /></span>
+            <span class="text">Back</span>
+          </button>
+          <button
+            class="item"
+            role="menuitemcheckbox"
+            aria-checked={holds}
+            tabindex="-1"
+            onclick={ontoggleholds}
+          >
+            <span class="check">{#if holds}<Icon name="check" />{/if}</span>
+            <span class="text">Touch and hold to right-click</span>
+          </button>
+        </div>
+      </div>
+      <dl class="gestures">
+        {#each gestures as [what, how] (what)}
+          <div>
+            <dt>{what}</dt>
+            <dd>{how}</dd>
+          </div>
+        {/each}
+      </dl>
     {:else}
       <div role="menu" aria-label="Session">
         {#if displays.length > 1 || shownWindow || onlistwindows}
@@ -395,7 +447,7 @@
               </button>
             {/if}
             {#if onlistwindows}
-              <button class="item" id="show-window" role="menuitem" tabindex="-1" onclick={() => showView('windows')}>
+              <button class="item" id="show-windows" role="menuitem" tabindex="-1" onclick={() => showView('windows')}>
                 <span class="check"></span>
                 <span class="text">{shownWindow ? 'Show another window' : 'Show one window'}</span>
                 <span class="more"><Icon name="forward" /></span>
@@ -426,6 +478,13 @@
             <button class="item" role="menuitem" tabindex="-1" onclick={() => run(onkeyboard)}>
               <span class="check"></span>
               <span class="text">Keyboard</span>
+            </button>
+          {/if}
+          {#if coarse}
+            <button class="item" id="show-gestures" role="menuitem" tabindex="-1" onclick={() => showView('gestures')}>
+              <span class="check"></span>
+              <span class="text">Touch gestures</span>
+              <span class="more"><Icon name="forward" /></span>
             </button>
           {/if}
           <button class="item" role="menuitem" tabindex="-1" onclick={() => run(onsendfiles)}>
@@ -631,6 +690,21 @@
     line-clamp: 2;
     white-space: normal;
     overflow-wrap: anywhere;
+  }
+
+  .gestures {
+    margin: var(--space-1) 0 0;
+    padding: var(--space-3) var(--space-3) var(--space-2);
+    border-top: 1px solid var(--overlay-border);
+  }
+
+  .gestures div {
+    margin-bottom: var(--space-3);
+  }
+
+  .gestures dd {
+    margin: 0;
+    color: var(--overlay-muted);
   }
 
   .note {

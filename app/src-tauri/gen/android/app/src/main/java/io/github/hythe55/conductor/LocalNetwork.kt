@@ -13,13 +13,15 @@ import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Finds PCs on the phone's local network and sends Wake-on-LAN packets over
  * Wi-Fi (or Ethernet). Tailscale cannot carry LAN broadcast packets.
- * Exposed to the page as window.ConductorNetwork.
+ * Exposed to the page as window.ConductorNetwork, which hears how sending
+ * went through [tell] as JSON.
  */
-class LocalNetwork(private val activity: Activity) {
+class LocalNetwork(private val activity: Activity, private val tell: (String) -> Unit) {
   private val connectivity by lazy {
     activity.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
   }
@@ -41,12 +43,16 @@ class LocalNetwork(private val activity: Activity) {
     runCatching { routes(adapters).isNotEmpty() }.getOrDefault(false)
 
   /**
-   * Sends magic packets directly on the matching physical network.
-   * This is called on Android's JavaScript bridge thread, not the UI thread.
-   * Returns false if no matching network exists or all sends fail.
+   * Sends magic packets directly on the matching physical network, on a thread
+   * of its own: the page stands still until a call into the app returns. The
+   * page hears {"id", "error"}, `error` being empty when they were sent.
    */
   @JavascriptInterface
-  fun wake(adapters: String): String {
+  fun wake(id: Int, adapters: String) {
+    Thread { tell(JSONObject().put("id", id).put("error", send(adapters)).toString()) }.start()
+  }
+
+  private fun send(adapters: String): String {
     if (!allowed()) return "Allow Nearby devices access for Conductor in Android settings to send wake packets."
     return try {
       val matches = routes(adapters)

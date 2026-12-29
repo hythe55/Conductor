@@ -1,13 +1,14 @@
 {
   "name": "conductor-app",
   "private": true,
-  "version": "0.1.23",
+  "version": "0.1.24",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.app.json && tsc -p tsconfig.node.json",
+    "test": "node --test \"src/**/*.test.ts\"",
     "build:host": "cargo build --release -p conductor-host",
     "tauri": "tauri"
   },

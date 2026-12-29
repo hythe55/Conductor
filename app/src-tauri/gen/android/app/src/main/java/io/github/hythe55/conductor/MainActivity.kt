@@ -13,16 +13,9 @@ class MainActivity : TauriActivity() {
       }
     }
   }
-  private val localNetwork by lazy { LocalNetwork(this) }
-  private val update by lazy {
-    AppUpdate(this) { json ->
-      runOnUiThread {
-        if (!isDestroyed) {
-          webView?.evaluateJavascript("window.dispatchEvent(new CustomEvent('conductorupdate', { detail: $json }))", null)
-        }
-      }
-    }
-  }
+  private val localNetwork by lazy { LocalNetwork(this) { json -> tell("conductorwake", json) } }
+  private val update by lazy { AppUpdate(this) { json -> tell("conductorupdate", json) } }
+  private var phone: Phone? = null
   private var webView: WebView? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -39,6 +32,22 @@ class MainActivity : TauriActivity() {
     webView.addJavascriptInterface(files, "ConductorAndroid")
     webView.addJavascriptInterface(localNetwork, "ConductorNetwork")
     webView.addJavascriptInterface(update, "ConductorUpdate")
+    phone?.stop()
+    val phone = Phone(this) { tell("conductornetwork", "null") }
+    this.phone = phone
+    webView.addJavascriptInterface(phone, "ConductorPhone")
+  }
+
+  /** Sends the page an event, with [json] as its detail. */
+  private fun tell(event: String, json: String) {
+    runOnUiThread {
+      if (!isDestroyed) webView?.evaluateJavascript("window.dispatchEvent(new CustomEvent('$event', { detail: $json }))", null)
+    }
+  }
+
+  override fun onDestroy() {
+    phone?.stop()
+    super.onDestroy()
   }
 
   override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {

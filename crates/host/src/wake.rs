@@ -144,6 +144,53 @@ fn magic_packet(mac: &str) -> Result<Vec<u8>> {
     Ok(packet)
 }
 
+/// The port wake packets are sent to, by Conductor and most other apps.
+pub const PORT: u16 = 9;
+/// Wake packets come several at a time; the rest of a bunch is ignored.
+const SAME_WAKE: Duration = Duration::from_secs(3);
+
+/// Calls `woken` whenever a wake packet for this PC arrives while it's on, for
+/// as long as this process runs. Laptops with Modern Standby keep running with
+/// the screen off while they look asleep, so there the packet arrives as
+/// ordinary data, and Windows does nothing about it.
+pub fn listen(woken: impl Fn() + Send + 'static) {
+    std::thread::spawn(move || {
+        let socket = match std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT)) {
+            Ok(socket) => socket,
+            Err(e) => return tracing::warn!("can't listen for wake packets: {e}"),
+        };
+        let mut last: Option<Instant> = None;
+        let mut buf = [0u8; 256];
+        loop {
+            let n = match socket.recv_from(&mut buf) {
+                Ok((n, _)) => n,
+                Err(e) => {
+                    tracing::debug!("listening for wake packets: {e}");
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+            };
+            let Some(mac) = woken_mac(&buf[..n]) else { continue };
+            if last.is_some_and(|t| t.elapsed() < SAME_WAKE) {
+                continue;
+            }
+            if adapters().unwrap_or_default().iter().any(|a| a.mac == mac) {
+                last = Some(Instant::now());
+                woken();
+            }
+        }
+    });
+}
+
+/// The MAC address a wake packet is for, written like [`WakeAdapter::mac`].
+fn woken_mac(packet: &[u8]) -> Option<String> {
+    let macs = packet.strip_prefix(&[0xff; 6])?.get(..16 * 6)?;
+    let mac = &macs[..6];
+    macs.chunks(6)
+        .all(|m| m == mac)
+        .then(|| mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"))
+}
+
 /// Records that a test wake worked, once sure this PC really did just wake up.
 pub fn confirm() -> Result<WakeInfo> {
     if !woke_recently() {
@@ -248,6 +295,12 @@ mod tests {
         assert_eq!(&packet[..6], &[0xff; 6]);
         assert_eq!(&packet[96..], &[0xa4, 0xb1, 0xc2, 0xd3, 0xe4, 0xf5]);
         assert_eq!(magic_packet("a4-b1-c2-d3-e4-f5").unwrap(), packet);
+        assert_eq!(woken_mac(&packet).as_deref(), Some("a4:b1:c2:d3:e4:f5"));
+        assert_eq!(woken_mac(&packet[..101]), None);
+        assert_eq!(woken_mac(&[0xff; 6]), None);
+        let mut mixed = packet.clone();
+        mixed[50] ^= 1;
+        assert_eq!(woken_mac(&mixed), None);
         assert!(magic_packet("a4:b1:c2").is_err());
         assert!(magic_packet("zz:b1:c2:d3:e4:f5").is_err());
     }

@@ -40,6 +40,11 @@ function normalized(video: HTMLVideoElement, clientX: number, clientY: number) {
 export interface DesktopInputOptions {
   /** Return true to keep a key combo on this device instead of sending it. */
   localShortcut(e: KeyboardEvent): boolean
+  /**
+   * Where the app can read this device's clipboard itself: sends its text to
+   * the remote PC, before the paste keys are. Browsers go by `onPaste` instead.
+   */
+  sendClipboard?(): void
   /** Gets this device's clipboard text when the user pastes, before the paste keys are sent. */
   onPaste?(text: string): void
   /**
@@ -60,7 +65,7 @@ const PEN_ERASER = 32
 /** How long to wait for the browser's paste event before sending the paste keys anyway. */
 const PASTE_WAIT_MS = 150
 
-function isPaste(e: KeyboardEvent) {
+export function isPaste(e: KeyboardEvent) {
   if (e.altKey || e.metaKey) return false
   return (e.ctrlKey && e.code === 'KeyV') || (e.shiftKey && !e.ctrlKey && e.code === 'Insert')
 }
@@ -226,7 +231,8 @@ export function attachDesktopInput(
       if (e.type === 'keyup') swallowed = null
       return
     }
-    if (opts.onPaste && e.type === 'keydown' && isPaste(e) && !deciding) {
+    if (opts.sendClipboard && e.type === 'keydown' && !e.repeat && isPaste(e)) opts.sendClipboard()
+    else if (opts.onPaste && e.type === 'keydown' && isPaste(e) && !deciding) {
       flushPaste()
       pendingPaste = e.code
       pasteTimer = window.setTimeout(flushPaste, PASTE_WAIT_MS)

@@ -15,6 +15,8 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use crate::service::SERVICE_NAME;
 
 const FIREWALL_RULE: &str = "Conductor";
+/// Lets wake packets in from the local network, for when only the screen is off.
+const WAKE_RULE: &str = "Conductor wake";
 /// Tailscale's address ranges. Nothing outside the tailnet can reach the host.
 const TAILNET_RANGES: &str = "100.64.0.0/10,fd7a:115c:a1e0::/48";
 const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
@@ -71,7 +73,9 @@ pub fn uninstall() -> Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .context("opening the service manager (run as administrator)")?;
     remove_service(&manager)?;
-    _ = netsh(&["delete", "rule", &format!("name={FIREWALL_RULE}")]);
+    for rule in [FIREWALL_RULE, WAKE_RULE] {
+        _ = netsh(&["delete", "rule", &format!("name={rule}")]);
+    }
     println!("Conductor service removed.");
     Ok(())
 }
@@ -101,7 +105,9 @@ fn remove_service(manager: &ServiceManager) -> Result<()> {
 }
 
 fn allow_through_firewall(exe: &Path) -> Result<()> {
-    _ = netsh(&["delete", "rule", &format!("name={FIREWALL_RULE}")]);
+    for rule in [FIREWALL_RULE, WAKE_RULE] {
+        _ = netsh(&["delete", "rule", &format!("name={rule}")]);
+    }
     netsh(&[
         "add",
         "rule",
@@ -113,7 +119,25 @@ fn allow_through_firewall(exe: &Path) -> Result<()> {
         "profile=any",
         &format!("remoteip={TAILNET_RANGES}"),
     ])
-    .context("adding the firewall rule")
+    .context("adding the firewall rule")?;
+    // Being controlled doesn't depend on this one.
+    let wake = netsh(&[
+        "add",
+        "rule",
+        &format!("name={WAKE_RULE}"),
+        "dir=in",
+        "action=allow",
+        "protocol=udp",
+        &format!("localport={}", crate::wake::PORT),
+        &format!("program={}", exe.display()),
+        "enable=yes",
+        "profile=any",
+        "remoteip=localsubnet",
+    ]);
+    if let Err(e) = wake {
+        tracing::warn!("adding the firewall rule for wake packets: {e:#}");
+    }
+    Ok(())
 }
 
 fn netsh(args: &[&str]) -> Result<()> {

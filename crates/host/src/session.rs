@@ -54,8 +54,13 @@ const CHANNELS_QUEUED_MAX: usize = 4 << 20;
 /// When the picture fails, try again after this long, doubling each time up
 /// to the most. Capture often fails for a moment, e.g. while Windows switches
 /// desktops.
-const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_FIRST: Duration = Duration::from_millis(500);
 const RETRY_MOST: Duration = Duration::from_secs(16);
+/// The client hears that the picture failed once it has kept failing this long.
+const FAILED_AFTER: Duration = Duration::from_secs(3);
+/// While the screen is off, there's no picture, so it's turned on this often
+/// until it stays on.
+const WAKE_SCREEN_EVERY: Duration = Duration::from_secs(3);
 /// How often to check whether the connection goes straight to the client or
 /// through a relay. Tailscale often starts relayed and finds a direct path
 /// a few seconds later.
@@ -138,8 +143,12 @@ struct Session {
     /// When to try starting the picture again after it failed.
     retry_at: Option<Instant>,
     retry_after: Duration,
-    /// Failures in a row. The first is retried before the client hears of it.
-    failures: u32,
+    /// Since when the picture has been failing.
+    failing: Option<Instant>,
+    /// The PC's screen is on, as the client was last told.
+    screen_on: bool,
+    /// When this last tried to turn the screen on.
+    woke_screen: Option<Instant>,
     stats: Stats,
     clipboard: SharedClipboard,
     cursor: Cursor,
@@ -210,7 +219,9 @@ async fn run(rtc: Rtc, socket: UdpSocket, params: Params, mut route_rx: mpsc::Re
         paused: false,
         retry_at: None,
         retry_after: RETRY_FIRST,
-        failures: 0,
+        failing: None,
+        screen_on: true,
+        woke_screen: None,
         stats: Stats::new(),
         clipboard: SharedClipboard::new(),
         cursor: Cursor::new(),
@@ -289,6 +300,7 @@ async fn run(rtc: Rtc, socket: UdpSocket, params: Params, mut route_rx: mpsc::Re
             _ = tick.tick() => {
                 ticks = ticks.wrapping_add(1);
                 s.injector.tick();
+                s.follow_screen();
                 if s.quality.update(s.carried, s.full_pixels, Instant::now()) {
                     s.requality();
                 }
@@ -382,6 +394,9 @@ impl Session {
                     if let Some(route) = self.route.clone() {
                         self.send(&HostMsg::Route { route });
                     }
+                    if !self.screen_on {
+                        self.send(&HostMsg::Screen { on: false });
+                    }
                 } else if label == FILE_CHANNEL {
                     self.incoming.open(id);
                 } else if label == COPIED_CHANNEL {
@@ -455,6 +470,36 @@ impl Session {
             },
             self.events_tx.clone(),
         ));
+    }
+
+    /// Turns this PC's screen on when it's off, and tells the client, who
+    /// otherwise waits for a picture without knowing why there isn't one.
+    fn follow_screen(&mut self) {
+        if !self.connected {
+            return;
+        }
+        let on = !crate::power::screen_off();
+        if on != self.screen_on {
+            tracing::info!("the screen is {}", if on { "on" } else { "off, turning it on" });
+            self.screen_on = on;
+            self.woke_screen = None;
+            self.send(&HostMsg::Screen { on });
+            if on {
+                // Whatever failed while it was off is worth another try now.
+                self.failing = None;
+                self.retry_after = RETRY_FIRST;
+                if let Some(p) = &self.pipeline {
+                    p.send(Control::Keyframe);
+                } else {
+                    self.retry_at = None;
+                    self.start_pipeline();
+                }
+            }
+        }
+        if !on && !self.paused && self.woke_screen.is_none_or(|t| t.elapsed() >= WAKE_SCREEN_EVERY) {
+            self.woke_screen = Some(Instant::now());
+            crate::power::wake_screen();
+        }
     }
 
     fn start_sound(&mut self) {
@@ -662,7 +707,7 @@ impl Session {
                 }
                 self.display = Some(display.clone());
                 self.window = window;
-                self.failures = 0;
+                self.failing = None;
                 self.retry_after = RETRY_FIRST;
                 let displays = crate::capture::displays().unwrap_or_default();
                 let window = window.and_then(window::info).map(|w| ShownWindow {
@@ -676,8 +721,8 @@ impl Session {
             PipelineEvent::Moved { view } => self.injector.set_display((view.x, view.y), (view.width, view.height)),
             PipelineEvent::Failed(message) => {
                 self.pipeline = None;
-                self.failures += 1;
-                if self.failures > 1 {
+                let since = *self.failing.get_or_insert_with(Instant::now);
+                if self.screen_on && since.elapsed() >= FAILED_AFTER {
                     self.send(&HostMsg::Error { message });
                 }
                 self.retry_at = Some(Instant::now() + self.retry_after);

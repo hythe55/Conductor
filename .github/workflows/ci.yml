@@ -22,6 +22,7 @@ jobs:
         run: |
           npm ci
           npm run check
+          npm test
           npm run build
       # The app bundles the release host binary, so build that before anything else.
       - name: Host

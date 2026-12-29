@@ -3,6 +3,8 @@ import type { Device, HostInfo, PowerAction, PowerSchedule, WakeAdapter, WakeInf
 
 /** The PC didn't answer at all. */
 export class Unreachable extends Problem {}
+/** The PC is there, but can't answer yet, such as just after it woke. */
+export class NotReady extends Problem {}
 /** Someone at the PC didn't let this device in, or nobody answered. */
 export class Refused extends Problem {}
 
@@ -28,6 +30,7 @@ async function request<T>(url: string, init?: RequestInit, refusal?: number): Pr
       await detail(),
     )
   }
+  if (res.status === 503) throw new NotReady('That PC isn’t ready yet. Try again in a moment.', await detail())
   if (!res.ok) throw new Problem("That PC couldn't handle the request. Try again, or restart it.", await detail())
   if (res.status === 204) return undefined as T
   return res.json() as Promise<T>
@@ -38,7 +41,12 @@ export function hostInfo(host: HostUrl): Promise<HostInfo> {
 }
 
 export function devices(host: HostUrl): Promise<Device[]> {
-  return request(`${host}/api/devices`)
+  return request(`${host}/api/devices`, { signal: AbortSignal.timeout(7000) })
+}
+
+/** The host's details if it answers soon, or null. */
+export function probe(host: HostUrl): Promise<HostInfo | null> {
+  return request<HostInfo>(`${host}/api/info`, { signal: AbortSignal.timeout(4000), cache: 'no-store' }).catch(() => null)
 }
 
 export const PORT = 4280
@@ -83,14 +91,22 @@ function post<T>(url: string, body: unknown): Promise<T> {
   return request(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
 }
 
-/** Whether the host answers right now. */
+/**
+ * Whether the PC answers at all right now. That includes refusing, as it can
+ * for a moment after waking up, before Tailscale there knows who's asking.
+ */
 export async function reachable(host: HostUrl): Promise<boolean> {
   try {
-    await request(`${host}/api/info`, { signal: AbortSignal.timeout(3000) })
+    await fetch(`${host}/api/info`, { mode: 'no-cors', cache: 'no-store', signal: AbortSignal.timeout(3000) })
     return true
   } catch {
     return false
   }
+}
+
+/** Turns on the screen of a PC that just woke, and keeps it awake for a few minutes. Hosts from 0.1.24. */
+export function wakeScreen(host: HostUrl): Promise<void> {
+  return post(`${host}/api/wake/screen`, {})
 }
 
 export function power(host: HostUrl, action: PowerAction): Promise<void> {

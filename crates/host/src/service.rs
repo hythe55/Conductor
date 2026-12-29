@@ -6,7 +6,7 @@
 //! sits idle, so the pair costs next to nothing.
 
 use std::ffi::{OsString, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -203,6 +203,9 @@ async fn supervise(mut stop: watch::Receiver<bool>, wake: Arc<Notify>) -> Result
         update: UpdateStatus::NotChecked,
         updates,
     }));
+    crate::power::watch_screen();
+    let woken_exe = std::env::current_exe()?;
+    crate::wake::listen(move || on_woken(&woken_exe));
     let pipe = tokio::spawn(serve_pipe(sup.clone(), wake.clone()));
     let updater = tokio::spawn(keep_updated(sup.clone(), update_requests, failed_update));
 
@@ -218,6 +221,29 @@ async fn supervise(mut stop: watch::Receiver<bool>, wake: Arc<Notify>) -> Result
     updater.abort();
     sup.lock().await.stop_agent();
     Ok(())
+}
+
+/// Another device sent this PC a wake packet, and it's on already. If its
+/// screen is off it looks asleep, so turn that on.
+fn on_woken(exe: &Path) {
+    if !crate::power::screen_off() || !Settings::load().hosting {
+        return;
+    }
+    tracing::info!("another device woke this PC; turning on the screen");
+    crate::power::stay_awake("another device");
+    // Input only counts from the session that's on the screen.
+    let Some(session) = console_session() else { return };
+    let ran = Job::new().and_then(|job| {
+        let child = spawn_in_session(&job, session, exe, "wake-screen")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.is_running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    });
+    if let Err(e) = ran {
+        tracing::warn!("turning on the screen: {e:#}");
+    }
 }
 
 /// Checks for updates now and then, and installs them when nobody is using

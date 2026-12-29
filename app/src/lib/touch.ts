@@ -1,3 +1,4 @@
+import { tick } from './phone'
 import type { ClientMsg, MouseButton } from './types'
 
 type Send = (msg: ClientMsg) => void
@@ -5,12 +6,20 @@ type Send = (msg: ClientMsg) => void
 // Fingers drive the remote pointer like a laptop trackpad, the way Microsoft's
 // Remote Desktop app does on phones:
 //   drag: move the pointer        tap: click         double-tap and drag: drag
-//   touch and hold: right-click   two-finger tap: right-click
+//   touch and hold, then let go: right-click
+//   two-finger tap: right-click   three-finger tap: middle-click
 //   two-finger drag: scroll       pinch: zoom (the view follows the pointer)
+// Moving always moves the pointer, however slowly and however long the finger
+// was still: only letting go without having moved clicks.
 // Pens and mice point directly and are handled by attachDesktopInput.
 
 const TAP_MS = 250
+/** How far a finger may move and still tap. The pointer goes back to where it was. */
 const TAP_SLOP = 10
+/** Movement less than this is a finger that isn't quite still. */
+const STILL_SLOP = 3
+/** The same once it has been held, so lifting it doesn't count as moving. */
+const HELD_SLOP = 8
 const DOUBLE_TAP_MS = 300
 const DOUBLE_TAP_SLOP = 40
 const LONG_PRESS_MS = 500
@@ -22,7 +31,7 @@ const EDGE = 0.12
 /** Windows wheel units per remote pixel, matching ~100px per 120-unit notch. */
 const WHEEL_PER_PIXEL = 1.2
 
-type Mode = 'idle' | 'press' | 'move' | 'drag' | 'two' | 'pinch' | 'scroll' | 'done'
+type Mode = 'idle' | 'press' | 'held' | 'move' | 'drag' | 'two' | 'three' | 'pinch' | 'scroll' | 'done'
 
 interface Point {
   x: number
@@ -34,6 +43,10 @@ export interface TouchInputOptions {
   displayWidth(): number
   /** After a tap clicked, from within the tap, so the phone keyboard can be opened. */
   onTap?(): void
+  /** Whether touching and holding right-clicks. */
+  holds(): boolean
+  /** Wraps each click, to hold down Ctrl or Shift around it. */
+  clicking(click: () => void): void
 }
 
 export function attachTouchInput(
@@ -54,7 +67,9 @@ export function attachTouchInput(
 
   const fingers = new Map<number, Point>()
   let mode: Mode = 'idle'
-  let start = { x: 0, y: 0, at: 0 }
+  let start = { x: 0, y: 0, at: 0, cx: 0, cy: 0, shown: false }
+  /** How far from where it landed the finger has been. */
+  let reached = 0
   let lastTap = { x: 0, y: 0, at: -Infinity }
   let dragArmed = false
   let longPress: number | undefined
@@ -133,7 +148,7 @@ export function attachTouchInput(
     lastMoveAt = now
     // Slow movements are precise; quick flicks cover the screen.
     speed = speed * 0.6 + (Math.hypot(dx, dy) / dt) * 0.4
-    const gain = Math.min(3, 1 + speed * 1.5)
+    const gain = Math.min(3, 0.4 + speed * 2.2)
     const b = base()
     cx = Math.min(1, Math.max(0, cx + (dx * gain) / (b.w * z)))
     cy = Math.min(1, Math.max(0, cy + (dy * gain) / (b.h * z)))
@@ -145,8 +160,10 @@ export function attachTouchInput(
 
   function click(button: MouseButton) {
     flushMove()
-    send({ t: 'mouseButton', button, down: true })
-    send({ t: 'mouseButton', button, down: false })
+    opts.clicking(() => {
+      send({ t: 'mouseButton', button, down: true })
+      send({ t: 'mouseButton', button, down: false })
+    })
   }
 
   function sendWheel() {
@@ -199,6 +216,28 @@ export function attachTouchInput(
   function clearLongPress() {
     clearTimeout(longPress)
     longPress = undefined
+    cursor.classList.remove('held')
+  }
+
+  /** The finger hasn't moved for a while. */
+  function onHold() {
+    longPress = undefined
+    if (mode !== 'press' || !showCursor) return
+    if (dragArmed) {
+      // The second tap of a double-tap stayed down: from here on, the smallest movement drags.
+      startDrag()
+    } else {
+      if (!opts.holds()) return
+      mode = 'held'
+      cursor.classList.add('held')
+    }
+    tick()
+  }
+
+  function startDrag() {
+    flushMove()
+    send({ t: 'mouseButton', button: 'left', down: true })
+    mode = 'drag'
   }
 
   function endDrag() {
@@ -224,18 +263,12 @@ export function attachTouchInput(
 
     if (fingers.size === 1) {
       mode = 'press'
-      start = { ...p, at: now }
+      start = { ...p, at: now, cx, cy, shown: showCursor }
+      reached = 0
       lastMoveAt = now
       speed = 0
       dragArmed = now - lastTap.at < DOUBLE_TAP_MS && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < DOUBLE_TAP_SLOP
-      if (!dragArmed) {
-        longPress = window.setTimeout(() => {
-          if (mode !== 'press' || !showCursor) return
-          mode = 'done'
-          click('right')
-          navigator.vibrate?.(10)
-        }, LONG_PRESS_MS)
-      }
+      longPress = window.setTimeout(onHold, LONG_PRESS_MS)
     } else if (fingers.size === 2) {
       clearLongPress()
       endDrag()
@@ -244,6 +277,9 @@ export function attachTouchInput(
       mode = 'two'
       two = { d0: Math.hypot(a.x - b.x, a.y - b.y), m0: m, z0: z, tx0: tx, ty0: ty, at: now, last: m, lastAt: now }
       trail = []
+    } else if (fingers.size === 3 && mode === 'two') {
+      mode = 'three'
+      start = { ...start, ...p, at: now }
     } else {
       clearLongPress()
       endDrag()
@@ -270,19 +306,25 @@ export function attachTouchInput(
 
     switch (mode) {
       case 'press':
-        if (Math.hypot(p.x - start.x, p.y - start.y) < TAP_SLOP) return
+      case 'held': {
+        reached = Math.max(reached, Math.hypot(p.x - start.x, p.y - start.y))
+        // Starting to drag presses the button, so be sure it isn't a second tap.
+        if (reached < (dragArmed ? TAP_SLOP : mode === 'held' ? HELD_SLOP : STILL_SLOP)) break
         clearLongPress()
-        if (dragArmed) {
-          flushMove()
-          send({ t: 'mouseButton', button: 'left', down: true })
-          mode = 'drag'
-        } else {
-          mode = 'move'
-        }
-        moveBy(p.x - prev.x, p.y - prev.y, now)
+        if (dragArmed) startDrag()
+        else mode = 'move'
+        // Phones only report movement once it's past a few pixels. The pointer doesn't jump by them.
+        const first = Math.min(1, STILL_SLOP / Math.max(1, Math.hypot(p.x - prev.x, p.y - prev.y)))
+        moveBy((p.x - prev.x) * first, (p.y - prev.y) * first, now)
         break
+      }
+      case 'three':
+        if (Math.hypot(p.x - prev.x, p.y - prev.y) > TAP_SLOP) mode = 'done'
+        // Kept where it was, to measure from there.
+        return
       case 'move':
       case 'drag':
+        reached = Math.max(reached, Math.hypot(p.x - start.x, p.y - start.y))
         moveBy(p.x - prev.x, p.y - prev.y, now)
         break
       case 'two':
@@ -325,8 +367,15 @@ export function attachTouchInput(
     const cancelled = e.type === 'pointercancel'
     clearLongPress()
 
-    if (mode === 'press' && fingers.size === 1 && !cancelled && now - start.at < TAP_MS) {
-      if (showCursor) {
+    // One that slipped has to be quick, or it's a small movement.
+    const quick = now - start.at < (mode === 'press' ? LONG_PRESS_MS : TAP_MS)
+    const tapped = (mode === 'press' || mode === 'move') && reached < TAP_SLOP && quick
+    if (tapped && fingers.size === 1 && !cancelled) {
+      // A finger that taps can slip a little. The click goes where the pointer was.
+      cx = start.cx
+      cy = start.cy
+      apply()
+      if (start.shown) {
         click('left')
         opts.onTap?.()
       } else {
@@ -336,6 +385,12 @@ export function attachTouchInput(
         flushMove()
       }
       lastTap = { x: start.x, y: start.y, at: now }
+    } else if (mode === 'held' && !cancelled) {
+      click('right')
+    } else if (mode === 'three' && !cancelled && now - start.at < TAP_MS * 1.5) {
+      showCursor = true
+      apply()
+      click('middle')
     } else if (mode === 'drag') {
       endDrag()
     } else if (mode === 'two' && !cancelled && now - two.at < TAP_MS * 1.5) {

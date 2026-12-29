@@ -204,8 +204,21 @@ fn unix_seconds(t: &str) -> Option<i64> {
     Some(days * 86_400 + h * 3600 + min * 60 + s - offset)
 }
 
+/// Whether a peer may connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Allowed,
+    /// It belongs to someone else.
+    Refused,
+    /// Tailscale didn't say whose it is, as happens for a moment after the PC
+    /// wakes up. Asking again soon is worth it.
+    Unknown,
+}
+
 /// Decides whether a peer may connect: it must belong to the same tailnet
-/// user as this machine. Results are cached briefly to keep requests cheap.
+/// user as this machine. Answers are cached briefly to keep requests cheap.
+/// Failures to get one aren't, or a PC that just woke up would turn its own
+/// owner away for as long.
 pub struct Gate {
     owner: i64,
     cache: Mutex<HashMap<IpAddr, (bool, Instant)>>,
@@ -217,27 +230,29 @@ impl Gate {
         Ok(Self { owner, cache: Mutex::new(HashMap::new()) })
     }
 
-    pub async fn allows(&self, ip: IpAddr) -> bool {
+    pub async fn check(&self, ip: IpAddr) -> Access {
         if ip.is_loopback() {
-            return true;
+            return Access::Allowed;
         }
-        if let Some((ok, at)) = self.cache.lock().unwrap().get(&ip) {
-            if at.elapsed() < WHOIS_TTL {
-                return *ok;
-            }
-        }
-        let ok = match run_json::<WhoIs>(&["whois", "--json", &ip.to_string()]).await {
-            Ok(w) => {
-                let user = w.user_profile.map(|u| u.id).or(w.node.map(|n| n.user));
-                user == Some(self.owner)
-            }
-            Err(e) => {
-                tracing::warn!("whois {ip} failed: {e:#}");
-                false
-            }
+        let cached = self.cache.lock().unwrap().get(&ip).copied();
+        let ok = match cached {
+            Some((ok, at)) if at.elapsed() < WHOIS_TTL => ok,
+            _ => match run_json::<WhoIs>(&["whois", "--json", &ip.to_string()]).await {
+                Ok(w) => {
+                    let Some(user) = w.user_profile.map(|u| u.id).or(w.node.map(|n| n.user)) else {
+                        return Access::Unknown;
+                    };
+                    let ok = user == self.owner;
+                    self.cache.lock().unwrap().insert(ip, (ok, Instant::now()));
+                    ok
+                }
+                Err(e) => {
+                    tracing::warn!("whois {ip} failed: {e:#}");
+                    return Access::Unknown;
+                }
+            },
         };
-        self.cache.lock().unwrap().insert(ip, (ok, Instant::now()));
-        ok
+        if ok { Access::Allowed } else { Access::Refused }
     }
 }
 

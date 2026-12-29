@@ -1,4 +1,4 @@
-import { createSession, Refused, type HostUrl, type SessionOptions } from './api'
+import { createSession, NotReady, Refused, Unreachable, type HostUrl, type SessionOptions } from './api'
 import { Problem, toProblem } from './errors'
 import type { ClientMsg, HostMsg } from './types'
 
@@ -26,6 +26,8 @@ export interface SessionHandlers {
 }
 
 const RECONNECT_DELAYS = [500, 1000, 2000, 4000, 8000]
+/** Waits between tries at first, when a PC that's there can still miss a request, such as just after it woke. */
+const FIRST_DELAYS = [500, 1000, 2000]
 
 /** Prefer H.264 High, then any H.264, then whatever else the browser has. */
 function preferH264(t: RTCRtpTransceiver) {
@@ -49,6 +51,13 @@ export class RemoteSession {
   private pc: RTCPeerConnection | null = null
   private channel: RTCDataChannel | null = null
   private attempt = 0
+  /** Tries at the first connection. */
+  private tries = 0
+  /** Was connected before, so losing the connection is worth getting over. */
+  private worked = false
+  /** Waiting to try again. */
+  private retryTimer: number | undefined
+  private failed = false
   private closed = false
   private disconnectTimer: number | undefined
   private lastStats: { at: number; bytes: number; frames: number } | null = null
@@ -65,6 +74,7 @@ export class RemoteSession {
   }
 
   async connect(): Promise<void> {
+    this.failed = false
     this.handlers.onState(this.attempt === 0 ? 'connecting' : 'reconnecting')
     this.teardown()
     const pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' })
@@ -103,6 +113,8 @@ export class RemoteSession {
         case 'connected':
           clearTimeout(this.disconnectTimer)
           this.attempt = 0
+          this.tries = 0
+          this.worked = true
           this.handlers.onState('connected')
           break
         case 'disconnected':
@@ -125,10 +137,15 @@ export class RemoteSession {
       await pc.setRemoteDescription({ type: 'answer', sdp: answer })
     } catch (e) {
       if (this.pc !== pc) return
+      const missed = e instanceof Unreachable || e instanceof NotReady
+      if (this.attempt === 0 && missed && this.tries < FIRST_DELAYS.length) {
+        this.again(FIRST_DELAYS[this.tries++])
+        return
+      }
+      this.tries = 0
       // Asking again, over and over, wouldn't help.
       if (this.attempt === 0 || e instanceof Refused) {
-        this.handlers.onState('failed', toProblem(e, 'Couldn’t start the connection. Try again.'))
-        this.teardown()
+        this.fail(toProblem(e, 'Couldn’t start the connection. Try again.'))
       } else {
         this.retry()
       }
@@ -138,16 +155,42 @@ export class RemoteSession {
   private retry() {
     if (this.closed) return
     if (this.attempt >= RECONNECT_DELAYS.length) {
+      if (!document.hidden) return this.fail(new Problem('Lost the connection and couldn’t get it back.'))
+      // Nobody is waiting while the page is hidden, and a phone may cut it off
+      // from the network. Coming back to it tries again.
       this.teardown()
-      this.handlers.onState('failed', new Problem('Lost the connection and couldn’t get it back.'))
+      this.failed = true
       return
     }
     const delay = RECONNECT_DELAYS[this.attempt++]
     this.handlers.onState('reconnecting')
+    this.again(delay)
+  }
+
+  private fail(problem: Problem) {
     this.teardown()
-    window.setTimeout(() => {
+    // Being turned away isn't something to try again unasked.
+    this.failed = !(problem instanceof Refused)
+    this.handlers.onState('failed', problem)
+  }
+
+  private again(delay: number) {
+    this.teardown()
+    this.retryTimer = window.setTimeout(() => {
       if (!this.closed) void this.connect()
     }, delay)
+  }
+
+  /**
+   * The page is back on screen, or on another network. A connection that's
+   * down is tried again right away rather than when its next turn comes.
+   */
+  resume() {
+    if (this.closed || !this.worked) return
+    if (this.failed || this.retryTimer || this.pc?.connectionState === 'disconnected') {
+      this.attempt = 1
+      void this.connect()
+    }
   }
 
   /** Another data channel alongside the control one, while connected. */
@@ -195,6 +238,8 @@ export class RemoteSession {
 
   private teardown() {
     clearTimeout(this.disconnectTimer)
+    clearTimeout(this.retryTimer)
+    this.retryTimer = undefined
     this.channel = null
     if (this.pc) {
       this.pc.onconnectionstatechange = null

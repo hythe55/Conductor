@@ -8,8 +8,9 @@ Your PCs are screens. Home is a wall of them, like monitors in a control room: e
 
 - **On, sharing its screen:** the latest picture of its main display.
 - **On, not sharing:** a drawing of how its displays are arranged.
+- **On, with its screen off:** the same, with "screen off" on its label. Connecting turns the screen on.
 - **Asleep or off:** dark glass with a dim moon or power symbol, like a monitor's standby light.
-- **Waking, restarting, asking before a power action:** written on the screen, the way a monitor shows its own messages.
+- **Waking, restarting, asking before a power action:** written on the screen, the way a monitor shows its own messages. On a phone the small screen has no room for that, so the label says it and questions come up in a sheet.
 
 The screen is dark in both themes, because it's glass.
 
@@ -37,13 +38,15 @@ Type sizes: 12 (notes), 14 (body), 18 (PC names), 20 (dialog titles), 28 (page t
 
 ## Surfaces
 
-**Your PCs (home).** A grid of screens, about 300px wide and more as the window grows. Under each, the label: the name, a status dot with a line of status, and one action (Connect or Wake) as a plain button, so the screens stay the boldest thing on the page. Clicking the screen also connects. Power actions (sleep, restart, shut down, schedule, test waking) sit behind a small power button in the screen's top-right corner, which right-clicking the screen opens too. On a phone, or a window as narrow as one, each PC is a row: a small screen beside its label. An empty or failed list is one sentence and one button.
+**Your PCs (home).** A grid of screens, about 300px wide and more as the window grows. Under each, the label: the name, a status dot with a line of status, and one action (Connect or Wake) as a plain button, so the screens stay the boldest thing on the page. Clicking the screen also connects. Power actions (sleep, restart, shut down, schedule, test waking) sit behind a small power button in the screen's top-right corner, which right-clicking the screen opens too. On a phone, or a window as narrow as one, each PC is a row: a small screen beside its label. Its power options, and the question before each, come up in a sheet from the bottom, and the row keeps its size whatever happens. Pulling down from the top looks for the PCs again, as the Refresh button does. A PC only shows as offline after it missed two answers in a row, never after one, and waking ends the moment the PC answers. An empty or failed list is one sentence and one button.
 
-**Session view.** Video edge to edge. One small handle (draggable, hideable, recalled with a shortcut or a touch gesture) opens a compact panel: displays, keyboard, clipboard/files, sound, hide screen, quality, disconnect. Stats overlay is off by default. No toasts over the stream; transient status (reconnecting, relayed) appears as a small inline chip on the handle. On touch screens, where there's no hover to bring it back, the handle dims instead of hiding. The stream surface itself takes keyboard focus without a focus ring: it fills the window, every key goes to the remote PC, and a ring around the whole picture would cover its edges. The session view is always dark, whatever the system theme.
+**Session view.** Video edge to edge. One small handle (draggable, hideable, recalled with a shortcut or a touch gesture) opens a compact panel: displays, keyboard, clipboard/files, sound, hide screen, quality, disconnect. Stats overlay is off by default. No toasts over the stream; transient status (reconnecting, relayed) appears as a small inline chip on the handle. On touch screens, where there's no hover to bring it back, the handle dims instead of hiding. The stream surface itself takes keyboard focus without a focus ring: it fills the window, every key goes to the remote PC, and a ring around the whole picture would cover its edges. The session view is always dark, whatever the system theme. In the Android app it fills the screen, and going back opens the menu rather than leaving at once.
+
+**Touch.** The screen works like a trackpad, listed under Touch gestures in the menu. Moving a finger only ever moves the pointer, however slowly. Touching and holding right-clicks when the finger lifts without having moved, with a tap that's felt and a ring around the pointer to say so; it can be turned off. Above the phone's keyboard are the keys it lacks, with Copy and Paste, and the rest behind one More button. Ctrl, Shift, Alt and Win apply to the next key or click, or stay down when tapped twice.
 
 **Settings.** Windows 11 style: a panel per group, one setting per row with a line icon, the control on the right, and a one-line description only where the label is not self-explanatory. No nested cards.
 
-**Dialogs.** Only for editing that needs room, like a PC's schedule. Questions before a power action are asked on that PC's screen, not in a dialog.
+**Dialogs.** Only for editing that needs room, like a PC's schedule. Questions before a power action are asked on that PC's screen, not in a dialog, except on a phone, where a sheet asks them.
 
 ## AI-isms to avoid
 
